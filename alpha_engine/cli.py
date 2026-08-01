@@ -151,6 +151,61 @@ def cmd_scan(
         typer.echo(f"\nSkipped: {', '.join(sorted(result.skipped))}")
 
 
+@app.command("signals")
+def cmd_signals(
+    open_paper: bool = typer.Option(
+        True, "--paper/--no-paper", help="Open qualified signals as paper trades"
+    ),
+) -> None:
+    """Scan the universe, print qualified trade cards, track them on paper."""
+    from alpha_engine.scoring.engine import ScoringEngine
+    from alpha_engine.signals.generator import SignalGenerator
+    from alpha_engine.signals.paper import PaperTrader
+
+    init_db()
+    with get_session_factory()() as session:
+        scan = ScoringEngine().scan(session)
+        signals = SignalGenerator().generate(session, scan)
+
+        typer.echo(f"\nRegime: {scan.regime.description}")
+        if not signals:
+            typer.echo("No qualified signals this cycle.")
+        for s in signals:
+            typer.echo(f"\n=== {s.symbol} — LONG (confidence {s.confidence:.0%}) ===")
+            typer.echo(f"  entry  {s.entry_price:,.4f}")
+            typer.echo(f"  stop   {s.stop_price:,.4f}")
+            typer.echo(f"  target {s.target_price:,.4f}  (R:R {s.risk_reward:.1f})")
+            typer.echo(f"  size   ${s.position_size_usd:,.0f} ({s.position_fraction:.0%})")
+            typer.echo(f"  hold   ~{s.expected_holding_bars} bars")
+            for line in s.reasoning:
+                typer.echo(f"  - {line}")
+
+        if open_paper and signals:
+            opened = PaperTrader().open_from_signals(session, signals)
+            typer.echo(f"\nPaper positions opened: {len(opened)}")
+
+
+@app.command("paper-update")
+def cmd_paper_update() -> None:
+    """Advance the paper ledger: check stops/targets on new bars."""
+    from alpha_engine.signals.paper import PaperTrader
+
+    init_db()
+    with get_session_factory()() as session:
+        trader = PaperTrader()
+        closed = trader.update(session)
+        for t in closed:
+            typer.echo(
+                f"closed #{t.id} {t.exit_reason:>6} @ {t.exit_price:,.4f} "
+                f"pnl ${t.pnl_usd:,.2f}"
+            )
+        stats = trader.ledger_stats(session)
+        typer.echo(
+            f"ledger: {stats['open']:.0f} open, {stats['closed']:.0f} closed, "
+            f"win rate {stats['win_rate']:.0%}, total pnl ${stats['total_pnl_usd']:,.2f}"
+        )
+
+
 @app.command("status")
 def cmd_status(limit: int = typer.Option(5, help="Number of runs to show")) -> None:
     """Show the most recent ingestion runs."""

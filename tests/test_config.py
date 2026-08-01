@@ -22,6 +22,8 @@ def test_settings_yaml_loads_and_validates() -> None:
         "trend", "momentum", "volume", "volatility", "liquidity"
     }
     assert params.regime.sma_fast < params.regime.sma_slow
+    assert params.signals.min_composite["bear"] > 100  # bear = no longs
+    assert params.risk.max_concurrent_positions >= 1
 
 
 def test_invalid_parameters_rejected() -> None:

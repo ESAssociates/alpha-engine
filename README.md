@@ -16,8 +16,8 @@ research; decisions remain human.
 | 3 | Backtesting engine (walk-forward, no lookahead) | ✅ |
 | 4 | Factor library (trend/momentum/volume/volatility/liquidity) | ✅ |
 | 5 | Scoring engine + BTC regime filter | ✅ |
-| 6 | Signals + risk module | next |
-| 7 | Telegram alerts + dashboard | planned |
+| 6 | Signals + risk + paper-trading ledger | ✅ |
+| 7 | Telegram alerts + scheduler + dashboard | next |
 
 ## Quick start
 
@@ -54,6 +54,8 @@ alpha_engine/
   backtesting/   event-driven engine, metrics, walk-forward, strategies
   factors/       independent scoring dimensions + cross-sectional normalizer
   scoring/       universe scan, composite ranking, BTC regime classifier
+  signals/       regime-gated trade cards + paper-trading ledger
+  risk/          position sizing, portfolio caps
   cli.py         command-line entry points
 config/settings.yaml   ALL tunable parameters
 tests/                 pytest suite (no network required)

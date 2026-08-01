@@ -105,6 +105,42 @@ class ScoreSnapshot(Base):
     regime: Mapped[str] = mapped_column(String(16))
 
 
+class PaperTrade(Base):
+    """One simulated position in the paper-trading ledger.
+
+    The ledger is the platform's verified live track record: every
+    qualified signal opens a paper position, and its outcome is measured
+    against the exact stop/target the signal declared.
+    """
+
+    __tablename__ = "paper_trades"
+    __table_args__ = (
+        Index("ix_paper_status", "status"),
+        Index("ix_paper_asset_status", "asset_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), index=True)
+    status: Mapped[str] = mapped_column(String(8), default="open")  # open|closed
+
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    entry_price: Mapped[float] = mapped_column(Float)
+    stop_price: Mapped[float] = mapped_column(Float)
+    target_price: Mapped[float] = mapped_column(Float)
+    quantity: Mapped[float] = mapped_column(Float)
+    size_usd: Mapped[float] = mapped_column(Float)
+    regime_at_entry: Mapped[str] = mapped_column(String(16))
+    composite_at_entry: Mapped[float] = mapped_column(Float)
+    confidence: Mapped[float] = mapped_column(Float)
+    reasoning: Mapped[str] = mapped_column(Text, default="")
+    bars_held: Mapped[int] = mapped_column(Integer, default=0)
+
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exit_reason: Mapped[str] = mapped_column(String(16), default="")
+    pnl_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
 class IngestionRun(Base):
     """Audit record for one ingestion pipeline execution."""
 

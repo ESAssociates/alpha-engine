@@ -117,6 +117,41 @@ regime:
   sma_fast: 50
   sma_slow: 200
 
+signals:
+  # At most this many signals per scan (the very best setups only).
+  top_n: 5
+  # Minimum composite score to qualify, PER REGIME. The bear threshold
+  # above 100 means: no long signals in a bear regime, ever.
+  min_composite:
+    bull: 70
+    neutral: 80
+    bear: 101
+  # Stop = entry - stop_atr_mult * ATR(atr_period); target from R:R.
+  atr_period: 14
+  stop_atr_mult: 2.0
+  target_risk_reward: 2.0
+  # Confidence = (composite/100) * regime multiplier. Reported, never
+  # used to size positions (sizing is risk-based, not conviction-based).
+  regime_confidence_mult:
+    bull: 1.0
+    neutral: 0.85
+    bear: 0.0
+  # Communicated expected holding period (bars of the scan timeframe).
+  expected_holding_bars: 20
+
+risk:
+  # Simulated capital for the paper-trading ledger.
+  paper_capital_usd: 10_000
+  # Fraction of capital risked per trade (entry->stop distance).
+  risk_per_trade_fraction: 0.01
+  # No position may exceed this fraction of capital.
+  max_position_fraction: 0.25
+  # Portfolio-level caps the per-trade sizing cannot see.
+  max_concurrent_positions: 5
+  max_total_exposure_fraction: 0.80
+  # Force-close paper positions held longer than this many bars.
+  max_holding_bars: 30
+
 strategies:
   # Baseline reference strategy — exists to validate the engine and provide
   # a performance floor. It is NOT a recommendation.

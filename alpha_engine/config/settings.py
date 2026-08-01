@@ -187,6 +187,37 @@ class RegimeParams(BaseModel):
         return self
 
 
+class SignalParams(BaseModel):
+    """Signal qualification and trade-card construction."""
+
+    top_n: int = Field(ge=1)
+    min_composite: dict[str, float]
+    atr_period: int = Field(ge=2)
+    stop_atr_mult: float = Field(gt=0)
+    target_risk_reward: float = Field(gt=0)
+    regime_confidence_mult: dict[str, float]
+    expected_holding_bars: int = Field(ge=1)
+
+    @field_validator("min_composite", "regime_confidence_mult")
+    @classmethod
+    def _all_regimes_present(cls, v: dict[str, float]) -> dict[str, float]:
+        missing = {"bull", "neutral", "bear"} - set(v)
+        if missing:
+            raise ValueError(f"missing regime keys: {missing}")
+        return v
+
+
+class RiskParams(BaseModel):
+    """Portfolio-level risk limits for the paper-trading ledger."""
+
+    paper_capital_usd: float = Field(gt=0)
+    risk_per_trade_fraction: float = Field(gt=0, le=0.1)
+    max_position_fraction: float = Field(gt=0, le=1.0)
+    max_concurrent_positions: int = Field(ge=1)
+    max_total_exposure_fraction: float = Field(gt=0, le=1.0)
+    max_holding_bars: int = Field(ge=1)
+
+
 class Parameters(BaseModel):
     """Root of all YAML-defined research parameters."""
 
@@ -199,6 +230,8 @@ class Parameters(BaseModel):
     factors: FactorsParams
     scoring: ScoringParams
     regime: RegimeParams
+    signals: SignalParams
+    risk: RiskParams
     strategies: dict[str, dict] = Field(default_factory=dict)
 
 

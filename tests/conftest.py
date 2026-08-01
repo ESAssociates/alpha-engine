@@ -19,7 +19,9 @@ from alpha_engine.config.settings import (
     Parameters,
     RegimeParams,
     RetryParams,
+    RiskParams,
     ScoringParams,
+    SignalParams,
     TrendFactorParams,
     UniverseParams,
     VolatilityFactorParams,
@@ -101,6 +103,23 @@ def params() -> Parameters:
             },
         ),
         regime=RegimeParams(symbol="BTC", sma_fast=50, sma_slow=200),
+        signals=SignalParams(
+            top_n=5,
+            min_composite={"bull": 70, "neutral": 80, "bear": 101},
+            atr_period=14,
+            stop_atr_mult=2.0,
+            target_risk_reward=2.0,
+            regime_confidence_mult={"bull": 1.0, "neutral": 0.85, "bear": 0.0},
+            expected_holding_bars=20,
+        ),
+        risk=RiskParams(
+            paper_capital_usd=10_000,
+            risk_per_trade_fraction=0.01,
+            max_position_fraction=0.25,
+            max_concurrent_positions=5,
+            max_total_exposure_fraction=0.80,
+            max_holding_bars=30,
+        ),
         strategies={},
     )
 
