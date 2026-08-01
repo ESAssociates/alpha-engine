@@ -157,6 +157,36 @@ signals:
     bear: 0.0
   # Communicated expected holding period (bars of the scan timeframe).
   expected_holding_bars: 20
+  # In gated regimes, still publish the top candidates as a WATCHLIST.
+  # These are explicitly not actionable — they exist so the buy list is
+  # ready when conditions change, and so we can later measure whether the
+  # regime gate helped or cost us.
+  watchlist_enabled: true
+  watchlist_top_n: 5
+  # Watchlist candidates must still clear this composite score.
+  watchlist_min_composite: 70
+
+liquidity_gate:
+  # Liquidity is scored as a factor, but capacity is a HARD constraint:
+  # a great setup you cannot enter or exit at a sane price is not a trade.
+  enabled: true
+  # Bars used to measure average daily dollar volume (close x volume).
+  lookback_bars: 30
+  # Absolute floor. Below this an asset is not researchable at any size.
+  min_adv_usd: 5_000_000
+  # Position may not exceed this share of ADV. Institutional desks work
+  # in low single digits; at 1% a full exit is a small part of one day.
+  max_participation_fraction: 0.01
+
+data_gate:
+  # Series carrying unresolved quality flags must not be scored: a factor
+  # computed on corrupt bars looks like evidence, which is worse than a
+  # missing factor.
+  enabled: true
+  # Bars examined for recent damage (older flags matter less).
+  lookback_bars: 90
+  # Outlier-return bars tolerated within the lookback before exclusion.
+  max_outlier_bars: 2
 
 risk:
   # Simulated capital for the paper-trading ledger.

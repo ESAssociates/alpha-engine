@@ -35,6 +35,7 @@ class CycleSummary(BaseModel):
     regime: str
     n_scored: int
     n_signals: int
+    n_watchlist: int = 0
     n_paper_opened: int
     n_paper_closed: int
     ledger: dict[str, float] = Field(default_factory=dict)
@@ -66,8 +67,10 @@ class Pipeline:
             run = self._ingestion.run(session)
             ingested = run.status == "success"
 
+        generator = SignalGenerator(self._params)
         scan = ScoringEngine(self._params).scan(session)
-        signals: list[TradeSignal] = SignalGenerator(self._params).generate(session, scan)
+        signals: list[TradeSignal] = generator.generate(session, scan)
+        watchlist: list[TradeSignal] = generator.watchlist(session, scan)
 
         trader = PaperTrader(self._params)
         closed = trader.update(session)          # manage existing positions first
@@ -77,9 +80,10 @@ class Pipeline:
         messages = [
             format_cycle_summary(
                 scan.regime, len(scan.scores), len(signals),
-                len(opened), len(closed), ledger,
+                len(opened), len(closed), ledger, len(watchlist),
             ),
             *[format_signal(s) for s in signals],
+            *[format_signal(w) for w in watchlist],
         ]
         sent = self._notifier.send_many(messages)
 
@@ -88,6 +92,7 @@ class Pipeline:
             regime=scan.regime.regime.value,
             n_scored=len(scan.scores),
             n_signals=len(signals),
+            n_watchlist=len(watchlist),
             n_paper_opened=len(opened),
             n_paper_closed=len(closed),
             ledger=ledger,

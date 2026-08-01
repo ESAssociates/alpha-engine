@@ -27,6 +27,7 @@ from alpha_engine.database.models import ScoreSnapshot
 from alpha_engine.database.repository import get_active_assets
 from alpha_engine.factors.normalize import percentile_scores
 from alpha_engine.factors.registry import build_factors
+from alpha_engine.market_data.data_gate import check_integrity
 from alpha_engine.market_data.peg_screen import is_pegged
 from alpha_engine.scoring.regime import classify_regime
 from alpha_engine.scoring.schemas import AssetScore, ScanResult
@@ -97,6 +98,11 @@ class ScoringEngine:
             if pegged and symbol != p.regime.symbol:
                 skipped[symbol] = reason
                 log.info("%s excluded — %s", symbol, reason)
+                continue
+            clean, why = check_integrity(df, p.data_gate, p.data_quality)
+            if not clean:
+                skipped[symbol] = why
+                log.info("%s excluded — %s", symbol, why)
                 continue
             raw_by_symbol[symbol] = {}
             for factor in factors:

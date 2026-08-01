@@ -55,6 +55,11 @@ class PaperTrader:
         exposure = sum(t.size_usd for t in current)
 
         for signal in signals:
+            if not signal.actionable:
+                # Watchlist entries are analysis, not trades. Guarding here
+                # as well as at the call site: a non-actionable idea must
+                # never reach the ledger by any path.
+                continue
             if signal.symbol in open_symbols:
                 log.info("%s: position already open, signal skipped", signal.symbol)
                 continue

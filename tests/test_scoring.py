@@ -46,6 +46,7 @@ def test_composite_empty_is_zero() -> None:
 
 def seed_asset(session, symbol: str, closes: np.ndarray, volume: float = 1e6,
                start: datetime = T0):
+    """Seed an asset. Default volume gives ample ADV for the capacity gate."""
     asset = upsert_asset(session, symbol=symbol, name=symbol,
                          market_cap_usd=1e10, market_cap_rank=1, daily_volume_usd=1e9)
     candles = [

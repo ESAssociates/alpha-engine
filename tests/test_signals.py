@@ -142,6 +142,81 @@ def test_generator_silent_in_bear_regime(session, params) -> None:
     assert signals == []  # rising alt is irrelevant: the regime gate closed
 
 
+def test_watchlist_appears_only_in_blocked_regime(session, params) -> None:
+    """Bear regime: no signals, but candidates are still published."""
+    rng = np.random.default_rng(31)
+    n = 80
+    jitter = lambda: 1 + rng.normal(0, 0.003, n)  # noqa: E731
+    seed_asset(session, "BTC", 500 * 0.985 ** np.arange(n) * jitter())  # falling
+    seed_asset(session, "AAA", 50 * 1.02 ** np.arange(n) * jitter())    # rising
+    session.commit()
+
+    p = make_scan_params(params)
+    p.signals.watchlist_min_composite = 0.0
+    scan = ScoringEngine(p).scan(session, persist=False)
+    assert scan.regime.regime.value == "bear"
+
+    gen = SignalGenerator(p)
+    assert gen.generate(session, scan) == []
+    watch = gen.watchlist(session, scan)
+    assert watch, "bear regime should still publish candidates"
+    for w in watch:
+        assert w.actionable is False
+        assert w.confidence == 0.0
+        assert "WATCHLIST ONLY" in w.reasoning[0]
+
+
+def test_no_watchlist_when_regime_permits(session, params) -> None:
+    """Bull regime: real signals are the answer, watchlist stays empty."""
+    seed_bull_universe(session)
+    p = make_scan_params(params)
+    p.signals.min_composite = {"bull": 0.0, "neutral": 0.0, "bear": 101.0}
+    scan = ScoringEngine(p).scan(session, persist=False)
+    gen = SignalGenerator(p)
+    assert gen.generate(session, scan)
+    assert gen.watchlist(session, scan) == []
+
+
+def test_watchlist_never_paper_traded(session, params) -> None:
+    """Hard safety property: non-actionable ideas must not reach the ledger."""
+    from alpha_engine.signals.paper import PaperTrader
+
+    rng = np.random.default_rng(33)
+    n = 80
+    jitter = lambda: 1 + rng.normal(0, 0.003, n)  # noqa: E731
+    seed_asset(session, "BTC", 500 * 0.985 ** np.arange(n) * jitter())
+    seed_asset(session, "AAA", 50 * 1.02 ** np.arange(n) * jitter())
+    session.commit()
+
+    p = make_scan_params(params)
+    p.signals.watchlist_min_composite = 0.0
+    scan = ScoringEngine(p).scan(session, persist=False)
+    watch = SignalGenerator(p).watchlist(session, scan)
+    assert watch
+
+    trader = PaperTrader(p)
+    assert trader.open_from_signals(session, watch) == []
+    assert trader.open_positions(session) == []
+
+
+def test_illiquid_candidate_rejected(session, params) -> None:
+    """Capacity gate: thin names never become signals."""
+    rng = np.random.default_rng(35)
+    n = 80
+    jitter = lambda: 1 + rng.normal(0, 0.003, n)  # noqa: E731
+    seed_asset(session, "BTC", 100 * 1.01 ** np.arange(n) * jitter())
+    # $100 price x 100 units = $10k/day, far below the $5m ADV floor
+    seed_asset(session, "THIN", 100 * 1.02 ** np.arange(n) * jitter(), volume=100.0)
+    session.commit()
+
+    p = make_scan_params(params)
+    p.signals.min_composite = {"bull": 0.0, "neutral": 0.0, "bear": 101.0}
+    scan = ScoringEngine(p).scan(session, persist=False)
+    assert any(s.symbol == "THIN" for s in scan.scores)  # scored...
+    signals = SignalGenerator(p).generate(session, scan)
+    assert all(s.symbol != "THIN" for s in signals)      # ...but not tradeable
+
+
 def test_generator_threshold_filters_low_scores(session, params) -> None:
     seed_bull_universe(session)
     p = make_scan_params(params)

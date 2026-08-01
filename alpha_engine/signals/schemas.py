@@ -34,6 +34,10 @@ class TradeSignal(BaseModel):
     #: Human-readable evidence, most important first.
     reasoning: list[str] = Field(default_factory=list)
 
+    #: False when the regime gate blocked the trade. Watchlist entries
+    #: carry full analysis but must never be traded or paper-traded.
+    actionable: bool = True
+
     @model_validator(mode="after")
     def _geometry_sane(self) -> TradeSignal:
         if not self.stop_price < self.entry_price < self.target_price:

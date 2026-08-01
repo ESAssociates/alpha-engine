@@ -26,9 +26,13 @@ _MAX_LEN = 4000  # Telegram hard limit is 4096; margin for safety
 
 
 def format_signal(signal: TradeSignal) -> str:
-    """One trade card as plain text."""
+    """One trade card as plain text (actionable or watchlist)."""
+    if signal.actionable:
+        header = f"{signal.symbol} — LONG  (confidence {signal.confidence:.0%})"
+    else:
+        header = f"[WATCHLIST] {signal.symbol} — not actionable this regime"
     lines = [
-        f"{signal.symbol} — LONG  (confidence {signal.confidence:.0%})",
+        header,
         f"entry   {signal.entry_price:,.4f}",
         f"stop    {signal.stop_price:,.4f}",
         f"target  {signal.target_price:,.4f}  (R:R {signal.risk_reward:.1f})",
@@ -41,6 +45,16 @@ def format_signal(signal: TradeSignal) -> str:
     return "\n".join(lines)
 
 
+def format_watchlist_note(n: int, regime: str) -> str:
+    """Explains why watchlist entries exist, so they are never misread."""
+    return (
+        f"{n} watchlist candidate(s) — these passed every test EXCEPT the "
+        f"{regime.upper()} regime gate. They are not trades and are not "
+        f"being paper-traded; they are tracked so the buy list is ready if "
+        f"conditions change."
+    )
+
+
 def format_cycle_summary(
     regime: RegimeState,
     n_scored: int,
@@ -48,13 +62,15 @@ def format_cycle_summary(
     n_opened: int,
     n_closed: int,
     ledger: dict[str, float],
+    n_watchlist: int = 0,
 ) -> str:
     """Header message summarizing one full cycle."""
+    watch = f" | watchlist: {n_watchlist}" if n_watchlist else ""
     return "\n".join(
         [
             "Alpha Engine cycle complete",
             f"regime: {regime.description}",
-            f"scored: {n_scored} assets | signals: {n_signals} | "
+            f"scored: {n_scored} assets | signals: {n_signals}{watch} | "
             f"paper opened: {n_opened} | closed: {n_closed}",
             f"ledger: {ledger.get('open', 0):.0f} open, "
             f"{ledger.get('closed', 0):.0f} closed, "

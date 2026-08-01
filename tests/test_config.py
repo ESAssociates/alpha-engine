@@ -24,6 +24,11 @@ def test_settings_yaml_loads_and_validates() -> None:
     assert params.regime.sma_fast < params.regime.sma_slow
     assert params.signals.min_composite["bear"] > 100  # bear = no longs
     assert params.risk.max_concurrent_positions >= 1
+    # gates must be armed in the shipped config, not silently off
+    assert params.peg_screen.enabled
+    assert params.liquidity_gate.enabled
+    assert params.data_gate.enabled
+    assert params.liquidity_gate.max_participation_fraction <= 0.05
 
 
 def test_invalid_parameters_rejected() -> None:

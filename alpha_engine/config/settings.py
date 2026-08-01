@@ -207,6 +207,9 @@ class SignalParams(BaseModel):
     target_risk_reward: float = Field(gt=0)
     regime_confidence_mult: dict[str, float]
     expected_holding_bars: int = Field(ge=1)
+    watchlist_enabled: bool = True
+    watchlist_top_n: int = Field(default=5, ge=1)
+    watchlist_min_composite: float = Field(default=70.0, ge=0, le=100)
 
     @field_validator("min_composite", "regime_confidence_mult")
     @classmethod
@@ -215,6 +218,23 @@ class SignalParams(BaseModel):
         if missing:
             raise ValueError(f"missing regime keys: {missing}")
         return v
+
+
+class LiquidityGateParams(BaseModel):
+    """Hard capacity constraints — distinct from the liquidity factor."""
+
+    enabled: bool
+    lookback_bars: int = Field(ge=1)
+    min_adv_usd: float = Field(ge=0)
+    max_participation_fraction: float = Field(gt=0, le=1.0)
+
+
+class DataGateParams(BaseModel):
+    """Exclusion of series carrying unresolved quality flags."""
+
+    enabled: bool
+    lookback_bars: int = Field(ge=1)
+    max_outlier_bars: int = Field(ge=0)
 
 
 class RiskParams(BaseModel):
@@ -242,6 +262,8 @@ class Parameters(BaseModel):
     scoring: ScoringParams
     regime: RegimeParams
     signals: SignalParams
+    liquidity_gate: LiquidityGateParams
+    data_gate: DataGateParams
     risk: RiskParams
     strategies: dict[str, dict] = Field(default_factory=dict)
 

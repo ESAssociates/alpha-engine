@@ -167,11 +167,14 @@ def cmd_signals(
         scan = ScoringEngine().scan(session)
         signals = SignalGenerator().generate(session, scan)
 
+        watchlist = SignalGenerator().watchlist(session, scan)
+
         typer.echo(f"\nRegime: {scan.regime.description}")
         if not signals:
             typer.echo("No qualified signals this cycle.")
-        for s in signals:
-            typer.echo(f"\n=== {s.symbol} — LONG (confidence {s.confidence:.0%}) ===")
+        for s in [*signals, *watchlist]:
+            label = "LONG" if s.actionable else "WATCHLIST — not actionable"
+            typer.echo(f"\n=== {s.symbol} — {label} (confidence {s.confidence:.0%}) ===")
             typer.echo(f"  entry  {s.entry_price:,.4f}")
             typer.echo(f"  stop   {s.stop_price:,.4f}")
             typer.echo(f"  target {s.target_price:,.4f}  (R:R {s.risk_reward:.1f})")
