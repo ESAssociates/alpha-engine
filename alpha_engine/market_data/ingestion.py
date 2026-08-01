@@ -24,7 +24,7 @@ from alpha_engine.database.models import Asset, IngestionRun
 from alpha_engine.database.repository import latest_bar_ts, upsert_asset, upsert_bars
 from alpha_engine.market_data.base import ListingsProvider, OHLCVProvider
 from alpha_engine.market_data.quality import has_blocking_errors, validate_series
-from alpha_engine.market_data.universe import bases_from_symbols, filter_universe
+from alpha_engine.market_data.universe import filter_universe, resolve_pairs
 
 log = get_logger(__name__)
 
@@ -47,9 +47,10 @@ class IngestionService:
         """Refresh the asset universe from listings + exchange symbols."""
         uni = self._params.universe
         listings = self._listings.top_coins(uni.max_rank)
-        symbols = self._ohlcv.list_symbols(uni.quote_currency)
-        tradeable = bases_from_symbols(symbols)
-        kept = filter_universe(listings, uni, tradeable_bases=tradeable)
+        symbols = self._ohlcv.list_symbols(uni.quote_currencies)
+        # base -> best available pair, honouring quote preference order
+        pairs = resolve_pairs(symbols, uni.quote_currencies)
+        kept = filter_universe(listings, uni, tradeable_bases=set(pairs))
 
         active_symbols: set[str] = set()
         assets: list[Asset] = []
@@ -59,7 +60,7 @@ class IngestionService:
                 symbol=coin.symbol,
                 name=coin.name,
                 coingecko_id=coin.coingecko_id,
-                exchange_symbol=f"{coin.symbol}/{uni.quote_currency}",
+                exchange_symbol=pairs[coin.symbol],
                 market_cap_usd=coin.market_cap_usd,
                 market_cap_rank=coin.market_cap_rank,
                 daily_volume_usd=coin.daily_volume_usd,

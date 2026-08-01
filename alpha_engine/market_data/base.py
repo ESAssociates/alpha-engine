@@ -9,6 +9,7 @@ touching the pipeline.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from datetime import datetime
 
 from alpha_engine.market_data.schemas import Candle, CoinListing
@@ -32,8 +33,8 @@ class OHLCVProvider(ABC):
         """
 
     @abstractmethod
-    def list_symbols(self, quote_currency: str) -> list[str]:
-        """Return tradeable spot symbols quoted in ``quote_currency``."""
+    def list_symbols(self, quote_currencies: Sequence[str]) -> list[str]:
+        """Return tradeable spot symbols quoted in any of ``quote_currencies``."""
 
 
 class ListingsProvider(ABC):

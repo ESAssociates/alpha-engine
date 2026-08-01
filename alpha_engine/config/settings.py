@@ -72,7 +72,7 @@ class UniverseParams(BaseModel):
     min_daily_volume_usd: float = Field(ge=0)
     min_listing_age_days: int = Field(ge=0)
     max_rank: int = Field(ge=1)
-    quote_currency: str
+    quote_currencies: list[str] = Field(min_length=1)
     exclude_stablecoins: bool
     exclude_wrapped: bool
     blacklist: list[str]
@@ -158,6 +158,16 @@ class FactorsParams(BaseModel):
     liquidity: LiquidityFactorParams
 
 
+class PegScreenParams(BaseModel):
+    """Behavioural detection of pegged assets (stablecoins, tokenized fiat)."""
+
+    enabled: bool
+    lookback_bars: int = Field(ge=2)
+    max_annualized_vol: float = Field(gt=0)
+    peg_band_fraction: float = Field(gt=0, lt=1)
+    min_bars_within_band: float = Field(gt=0, le=1)
+
+
 class ScoringParams(BaseModel):
     """Universe-scan settings and composite weights."""
 
@@ -228,6 +238,7 @@ class Parameters(BaseModel):
     backtest: BacktestParams
     walkforward: WalkforwardParams
     factors: FactorsParams
+    peg_screen: PegScreenParams
     scoring: ScoringParams
     regime: RegimeParams
     signals: SignalParams

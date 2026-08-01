@@ -20,8 +20,9 @@ class FakeOHLCV(OHLCVProvider):
     def fetch_ohlcv(self, symbol: str, timeframe: str, since: datetime, limit: int) -> list[Candle]:
         return [c for c in self.candles if c.ts >= since][:limit]
 
-    def list_symbols(self, quote_currency: str) -> list[str]:
-        return [f"BTC/{quote_currency}", f"ETH/{quote_currency}"]
+    def list_symbols(self, quote_currencies) -> list[str]:
+        quote = quote_currencies[0]
+        return [f"BTC/{quote}", f"ETH/{quote}"]
 
 
 class FakeListings(ListingsProvider):

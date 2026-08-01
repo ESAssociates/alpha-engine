@@ -63,3 +63,35 @@ def filter_universe(
 def bases_from_symbols(symbols: Sequence[str]) -> set[str]:
     """Extract base assets from exchange symbols like 'BTC/USDT' -> {'BTC'}."""
     return {s.split("/")[0].upper() for s in symbols if "/" in s}
+
+
+def resolve_pairs(
+    symbols: Sequence[str], quote_currencies: Sequence[str]
+) -> dict[str, str]:
+    """Map each base asset to its best available exchange pair.
+
+    Quotes are tried in configured order, so a USDT-dominant exchange
+    (Binance) and a USD-dominant one (Kraken, Coinbase) both yield a
+    full universe from the same configuration.
+
+    Args:
+        symbols: Exchange symbols, e.g. ["BTC/USDT", "ETH/USD"].
+        quote_currencies: Preferred quotes, most preferred first.
+
+    Returns:
+        base symbol -> chosen pair, e.g. {"BTC": "BTC/USDT"}.
+    """
+    by_quote: dict[str, set[str]] = {q.upper(): set() for q in quote_currencies}
+    for sym in symbols:
+        if "/" not in sym:
+            continue
+        base, _, quote = sym.partition("/")
+        quote = quote.upper()
+        if quote in by_quote:
+            by_quote[quote].add(base.upper())
+
+    pairs: dict[str, str] = {}
+    for quote in (q.upper() for q in quote_currencies):
+        for base in by_quote[quote]:
+            pairs.setdefault(base, f"{base}/{quote}")
+    return pairs

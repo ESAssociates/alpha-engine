@@ -26,6 +26,7 @@ from alpha_engine.database.models import ScoreSnapshot
 from alpha_engine.database.repository import get_active_assets
 from alpha_engine.factors.normalize import percentile_scores
 from alpha_engine.factors.registry import build_factors
+from alpha_engine.market_data.peg_screen import is_pegged
 from alpha_engine.scoring.regime import classify_regime
 from alpha_engine.scoring.schemas import AssetScore, ScanResult
 from alpha_engine.scoring.strategy_helpers import weighted_composite
@@ -68,6 +69,11 @@ class ScoringEngine:
                 continue
             if len(df) < scoring.min_history_bars:
                 skipped[symbol] = f"history {len(df)} < {scoring.min_history_bars} bars"
+                continue
+            pegged, reason = is_pegged(df, p.peg_screen)
+            if pegged and symbol != p.regime.symbol:
+                skipped[symbol] = reason
+                log.info("%s excluded — %s", symbol, reason)
                 continue
             raw_by_symbol[symbol] = {}
             for factor in factors:

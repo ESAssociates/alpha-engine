@@ -26,7 +26,10 @@ universe:
   min_daily_volume_usd: 10_000_000     # tradeable size for swing positions
   min_listing_age_days: 90             # enough history to compute factors
   max_rank: 300                        # top-N by market cap considered
-  quote_currency: "USDT"               # pair quote used on the exchange
+  # Preferred pair quotes, in order. The first quote the exchange actually
+  # lists for an asset is used. Binance is USDT-dominant; Kraken/Coinbase
+  # are USD-dominant, so both are tried.
+  quote_currencies: ["USDT", "USD"]
   exclude_stablecoins: true
   exclude_wrapped: true
   # Symbols always excluded (leveraged tokens, known rebases, etc.)
@@ -93,6 +96,22 @@ factors:
   liquidity:
     # Rolling mean daily dollar volume (close * volume).
     window: 30
+
+# Behavioural screen: excludes pegged assets (stablecoins, tokenized
+# fiat/commodities) by what they DO, not by name. A hardcoded symbol list
+# can never keep up with new launches, and pegged assets systematically
+# win a volatility factor while faking perfect trend scores.
+peg_screen:
+  enabled: true
+  # Bars examined for peg behaviour.
+  lookback_bars: 90
+  # Annualized realized vol below this = suspiciously flat for crypto.
+  # Majors run 40-90%; stablecoins run under 2%.
+  max_annualized_vol: 0.15
+  # Fraction of lookback bars whose close sits within peg_band of the
+  # series median. Pegged assets stay glued; real assets wander.
+  peg_band_fraction: 0.02
+  min_bars_within_band: 0.90
 
 scoring:
   # Timeframe the universe scan runs on.

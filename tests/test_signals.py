@@ -77,6 +77,26 @@ def seed_bull_universe(session, extra_symbols: list[str] | None = None) -> None:
     session.commit()
 
 
+def test_pegged_asset_never_reaches_signals(session, params) -> None:
+    """Regression: stablecoins swept the top ranks on the first live run."""
+    rng = np.random.default_rng(21)
+    n = 120
+    seed_asset(session, "BTC", 100 * 1.01 ** np.arange(n) * (1 + rng.normal(0, 0.003, n)))
+    seed_asset(session, "USDG", np.ones(n) * (1 + rng.normal(0, 0.0004, n)))
+    session.commit()
+
+    p = make_scan_params(params, n_bars_min=100)
+    p.peg_screen.lookback_bars = 90
+    p.signals.min_composite = {"bull": 0.0, "neutral": 0.0, "bear": 101.0}
+    scan = ScoringEngine(p).scan(session, persist=False)
+
+    assert "USDG" in scan.skipped
+    assert "pegged" in scan.skipped["USDG"]
+    assert all(s.symbol != "USDG" for s in scan.scores)
+    signals = SignalGenerator(p).generate(session, scan)
+    assert all(s.symbol != "USDG" for s in signals)
+
+
 def test_generator_produces_valid_cards_in_bull(session, params) -> None:
     seed_bull_universe(session)
     p = make_scan_params(params)

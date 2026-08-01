@@ -61,6 +61,7 @@ def make_scan_params(params, n_bars_min: int = 60):
     """Shrink windows so tests need little synthetic history."""
     p = params.model_copy(deep=True)
     p.scoring.min_history_bars = n_bars_min
+    p.peg_screen.lookback_bars = min(60, n_bars_min)
     p.factors.trend.sma_short = 5
     p.factors.trend.sma_mid = 10
     p.factors.trend.sma_long = 20

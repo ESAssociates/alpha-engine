@@ -7,6 +7,7 @@ by ccxt's built-in throttle and our configured requests-per-minute cap.
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 import ccxt
@@ -94,8 +95,9 @@ class CCXTProvider(OHLCVProvider):
         candles.sort(key=lambda c: c.ts)
         return candles
 
-    def list_symbols(self, quote_currency: str) -> list[str]:
-        """All active spot symbols with the given quote, e.g. 'BTC/USDT'."""
+    def list_symbols(self, quote_currencies: Sequence[str]) -> list[str]:
+        """All active spot symbols quoted in any accepted currency."""
+        wanted = {q.upper() for q in quote_currencies}
         try:
             markets = self._exchange.load_markets()
         except ccxt.BaseError as exc:
@@ -103,5 +105,7 @@ class CCXTProvider(OHLCVProvider):
         return sorted(
             m["symbol"]
             for m in markets.values()
-            if m.get("spot") and m.get("active") and m.get("quote") == quote_currency
+            if m.get("spot")
+            and m.get("active")
+            and str(m.get("quote", "")).upper() in wanted
         )

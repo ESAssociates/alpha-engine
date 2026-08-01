@@ -1,7 +1,11 @@
 """Universe filters: each rule excludes exactly what it should."""
 
 from alpha_engine.market_data.schemas import CoinListing
-from alpha_engine.market_data.universe import bases_from_symbols, filter_universe
+from alpha_engine.market_data.universe import (
+    bases_from_symbols,
+    filter_universe,
+    resolve_pairs,
+)
 
 
 def listing(**kw) -> CoinListing:
@@ -64,3 +68,20 @@ def test_not_tradeable_excluded(params) -> None:
 
 def test_bases_from_symbols() -> None:
     assert bases_from_symbols(["BTC/USDT", "ETH/USDT", "BAD"]) == {"BTC", "ETH"}
+
+
+def test_resolve_pairs_prefers_first_quote() -> None:
+    pairs = resolve_pairs(["BTC/USDT", "BTC/USD", "ETH/USD"], ["USDT", "USD"])
+    assert pairs == {"BTC": "BTC/USDT", "ETH": "ETH/USD"}
+
+
+def test_resolve_pairs_usd_only_exchange() -> None:
+    """Kraken-style listing: USD quotes must still yield a full universe."""
+    pairs = resolve_pairs(["BTC/USD", "ETH/USD", "SOL/USD"], ["USDT", "USD"])
+    assert set(pairs) == {"BTC", "ETH", "SOL"}
+    assert all(p.endswith("/USD") for p in pairs.values())
+
+
+def test_resolve_pairs_ignores_other_quotes() -> None:
+    pairs = resolve_pairs(["BTC/EUR", "ETH/BTC", "SOL/USD"], ["USDT", "USD"])
+    assert pairs == {"SOL": "SOL/USD"}
