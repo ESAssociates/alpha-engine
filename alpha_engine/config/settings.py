@@ -93,6 +93,26 @@ class DatabaseParams(BaseModel):
     upsert_chunk_size: int = Field(ge=1)
 
 
+class BacktestParams(BaseModel):
+    """Simulation costs, sizing, and constraints."""
+
+    initial_capital_usd: float = Field(gt=0)
+    fee_bps_per_side: float = Field(ge=0)
+    slippage_bps: float = Field(ge=0)
+    risk_per_trade_fraction: float = Field(gt=0, le=0.1)
+    max_position_fraction: float = Field(gt=0, le=1.0)
+    max_holding_bars: int = Field(ge=1)
+    annualization_days: int = Field(ge=1)
+
+
+class WalkforwardParams(BaseModel):
+    """Walk-forward validation window sizes (in bars)."""
+
+    train_bars: int = Field(ge=1)
+    test_bars: int = Field(ge=1)
+    step_bars: int = Field(ge=1)
+
+
 class Parameters(BaseModel):
     """Root of all YAML-defined research parameters."""
 
@@ -100,6 +120,9 @@ class Parameters(BaseModel):
     universe: UniverseParams
     data_quality: DataQualityParams
     database: DatabaseParams
+    backtest: BacktestParams
+    walkforward: WalkforwardParams
+    strategies: dict[str, dict] = Field(default_factory=dict)
 
 
 def _default_yaml_path() -> Path:

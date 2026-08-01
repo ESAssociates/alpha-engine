@@ -47,3 +47,36 @@ data_quality:
 database:
   # Batch size for bulk upserts.
   upsert_chunk_size: 5000
+
+backtest:
+  initial_capital_usd: 10_000
+  # Taker fee per side, basis points (10 = 0.10%, typical spot taker).
+  fee_bps_per_side: 10
+  # Adverse price movement applied to every fill, basis points.
+  slippage_bps: 5
+  # Fraction of current equity risked per trade (distance to stop).
+  risk_per_trade_fraction: 0.01
+  # Hard cap: no position may exceed this fraction of equity.
+  max_position_fraction: 0.25
+  # Force-close positions held longer than this many bars.
+  max_holding_bars: 30
+  # Crypto trades every day; annualize with 365, not 252.
+  annualization_days: 365
+
+walkforward:
+  # Bars used to fit/select parameters ...
+  train_bars: 500
+  # ... then evaluated out-of-sample on the next unseen block.
+  test_bars: 125
+  # Window advance per fold (== test_bars -> contiguous, non-overlapping).
+  step_bars: 125
+
+strategies:
+  # Baseline reference strategy — exists to validate the engine and provide
+  # a performance floor. It is NOT a recommendation.
+  ma_cross:
+    fast_period: 20
+    slow_period: 50
+    atr_period: 14
+    stop_atr_mult: 2.0
+    target_risk_reward: 2.0

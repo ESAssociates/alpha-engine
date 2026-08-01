@@ -59,6 +59,50 @@ def cmd_ingest() -> None:
     )
 
 
+@app.command("backtest")
+def cmd_backtest(
+    symbol: str = typer.Argument(..., help="Asset symbol, e.g. BTC"),
+    timeframe: str = typer.Option("1d", help="Bar timeframe, e.g. 1d or 4h"),
+    strategy: str = typer.Option("ma_cross", help="Strategy name from settings.yaml"),
+) -> None:
+    """Backtest a strategy on stored data and print the metrics report."""
+    from alpha_engine.backtesting.data import load_bars
+    from alpha_engine.backtesting.engine import Backtester
+    from alpha_engine.backtesting.strategy import MovingAverageCrossStrategy
+    from alpha_engine.config import get_parameters
+
+    params = get_parameters()
+    if strategy != "ma_cross":
+        raise typer.BadParameter(f"unknown strategy '{strategy}' (available: ma_cross)")
+    strat = MovingAverageCrossStrategy(**params.strategies["ma_cross"])
+
+    init_db()
+    with get_session_factory()() as session:
+        df = load_bars(session, symbol.upper(), timeframe)
+
+    result = Backtester(params.backtest).run(df, strat, symbol=symbol.upper(), timeframe=timeframe)
+    m = result.metrics
+    typer.echo(f"\n{result.strategy_name} on {result.symbol} {timeframe}  "
+               f"({result.start_ts:%Y-%m-%d} -> {result.end_ts:%Y-%m-%d})")
+    typer.echo("-" * 56)
+    rows = [
+        ("Trades", f"{m.n_trades}"),
+        ("Win rate", f"{m.win_rate:.1%}"),
+        ("Profit factor", f"{m.profit_factor:.2f}"),
+        ("Expectancy", f"${m.expectancy_usd:,.2f}"),
+        ("Avg winner / loser", f"${m.avg_winner_usd:,.2f} / ${m.avg_loser_usd:,.2f}"),
+        ("Avg bars held", f"{m.avg_bars_held:.1f}"),
+        ("Total return", f"{m.total_return_pct:+.1f}%"),
+        ("CAGR", f"{m.cagr_pct:+.1f}%"),
+        ("Sharpe / Sortino", f"{m.sharpe:.2f} / {m.sortino:.2f}"),
+        ("Max drawdown", f"{m.max_drawdown_pct:.1f}%"),
+        ("Fees paid", f"${m.total_fees_usd:,.2f}"),
+        ("Final equity", f"${result.final_equity:,.2f}"),
+    ]
+    for label, value in rows:
+        typer.echo(f"{label:<20} {value}")
+
+
 @app.command("status")
 def cmd_status(limit: int = typer.Option(5, help="Number of runs to show")) -> None:
     """Show the most recent ingestion runs."""

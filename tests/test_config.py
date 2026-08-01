@@ -15,6 +15,8 @@ def test_settings_yaml_loads_and_validates() -> None:
     assert params.universe.max_rank >= 1
     assert params.data_quality.max_abs_log_return > 0
     assert "1d" in params.market_data.backfill_days
+    assert params.backtest.risk_per_trade_fraction <= 0.1
+    assert "ma_cross" in params.strategies
 
 
 def test_invalid_parameters_rejected() -> None:

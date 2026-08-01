@@ -9,12 +9,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from alpha_engine.config.settings import (
+    BacktestParams,
     DatabaseParams,
     DataQualityParams,
     MarketDataParams,
     Parameters,
     RetryParams,
     UniverseParams,
+    WalkforwardParams,
 )
 from alpha_engine.database.models import Base
 from alpha_engine.market_data.schemas import Candle
@@ -62,6 +64,17 @@ def params() -> Parameters:
             enforce_ohlc_invariants=True,
         ),
         database=DatabaseParams(upsert_chunk_size=1000),
+        backtest=BacktestParams(
+            initial_capital_usd=10_000,
+            fee_bps_per_side=10,
+            slippage_bps=5,
+            risk_per_trade_fraction=0.01,
+            max_position_fraction=0.25,
+            max_holding_bars=30,
+            annualization_days=365,
+        ),
+        walkforward=WalkforwardParams(train_bars=500, test_bars=125, step_bars=125),
+        strategies={},
     )
 
 
