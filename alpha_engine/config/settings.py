@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # ----------------------------------------------------------------------
@@ -158,6 +158,35 @@ class FactorsParams(BaseModel):
     liquidity: LiquidityFactorParams
 
 
+class ScoringParams(BaseModel):
+    """Universe-scan settings and composite weights."""
+
+    timeframe: str
+    min_history_bars: int = Field(ge=1)
+    weights: dict[str, float]
+
+    @field_validator("weights")
+    @classmethod
+    def _positive_weights(cls, v: dict[str, float]) -> dict[str, float]:
+        if not v or any(w <= 0 for w in v.values()):
+            raise ValueError("all factor weights must be positive")
+        return v
+
+
+class RegimeParams(BaseModel):
+    """BTC regime classification settings."""
+
+    symbol: str
+    sma_fast: int = Field(ge=2)
+    sma_slow: int = Field(ge=2)
+
+    @model_validator(mode="after")
+    def _fast_before_slow(self) -> RegimeParams:
+        if self.sma_fast >= self.sma_slow:
+            raise ValueError("sma_fast must be < sma_slow")
+        return self
+
+
 class Parameters(BaseModel):
     """Root of all YAML-defined research parameters."""
 
@@ -168,6 +197,8 @@ class Parameters(BaseModel):
     backtest: BacktestParams
     walkforward: WalkforwardParams
     factors: FactorsParams
+    scoring: ScoringParams
+    regime: RegimeParams
     strategies: dict[str, dict] = Field(default_factory=dict)
 
 

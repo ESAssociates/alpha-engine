@@ -18,6 +18,10 @@ def test_settings_yaml_loads_and_validates() -> None:
     assert params.backtest.risk_per_trade_fraction <= 0.1
     assert "ma_cross" in params.strategies
     assert params.factors.trend.sma_short < params.factors.trend.sma_long
+    assert set(params.scoring.weights) == {
+        "trend", "momentum", "volume", "volatility", "liquidity"
+    }
+    assert params.regime.sma_fast < params.regime.sma_slow
 
 
 def test_invalid_parameters_rejected() -> None:

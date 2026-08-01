@@ -1,0 +1,153 @@
+"""Universe scoring engine.
+
+For every active asset with sufficient history:
+    1. compute each factor's latest raw value,
+    2. convert raw values to 0-100 cross-sectional percentile scores,
+    3. combine into a weighted composite (weights renormalized over the
+       factors actually present for that asset),
+    4. rank, persist snapshots, and return the full breakdown.
+
+The BTC regime is classified once per scan and attached to every
+snapshot — signals in Phase 6 read it as their master gate.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime, timezone
+
+from sqlalchemy.orm import Session
+
+from alpha_engine.backtesting.data import load_bars
+from alpha_engine.config import Parameters, get_parameters
+from alpha_engine.core.logging import get_logger
+from alpha_engine.database.models import ScoreSnapshot
+from alpha_engine.database.repository import get_active_assets
+from alpha_engine.factors.normalize import percentile_scores
+from alpha_engine.factors.registry import build_factors
+from alpha_engine.scoring.regime import classify_regime
+from alpha_engine.scoring.schemas import AssetScore, ScanResult
+from alpha_engine.scoring.strategy_helpers import weighted_composite
+
+log = get_logger(__name__)
+
+
+class ScoringEngine:
+    """Computes the ranked universe scoreboard from stored data."""
+
+    def __init__(self, params: Parameters | None = None) -> None:
+        self._params = params or get_parameters()
+
+    def scan(self, session: Session, persist: bool = True) -> ScanResult:
+        """Run one full universe scan.
+
+        Args:
+            session: Open DB session.
+            persist: Write ScoreSnapshot rows (disable in research loops).
+        """
+        p = self._params
+        scoring = p.scoring
+        factors = build_factors(p.factors)
+
+        # ---- regime from the reference asset ---------------------------
+        btc_df = load_bars(session, p.regime.symbol, scoring.timeframe)
+        regime_state = classify_regime(btc_df, p.regime)
+
+        # ---- factor raw values per asset -------------------------------
+        raw_by_factor: dict[str, dict[str, float]] = {f.name: {} for f in factors}
+        raw_by_symbol: dict[str, dict[str, float]] = {}
+        skipped: dict[str, str] = {}
+
+        for asset in get_active_assets(session):
+            symbol = asset.symbol
+            try:
+                df = load_bars(session, symbol, scoring.timeframe)
+            except ValueError:
+                skipped[symbol] = "no stored bars"
+                continue
+            if len(df) < scoring.min_history_bars:
+                skipped[symbol] = f"history {len(df)} < {scoring.min_history_bars} bars"
+                continue
+            raw_by_symbol[symbol] = {}
+            for factor in factors:
+                value = factor.latest(df)
+                raw_by_factor[factor.name][symbol] = value
+                raw_by_symbol[symbol][factor.name] = value
+
+        # ---- cross-sectional percentile scores -------------------------
+        scores_by_factor = {
+            f.name: percentile_scores(raw_by_factor[f.name], f.higher_is_better)
+            for f in factors
+        }
+
+        # ---- weighted composite per asset ------------------------------
+        results: list[AssetScore] = []
+        for symbol, raw in raw_by_symbol.items():
+            factor_scores = {
+                name: scores[symbol]
+                for name, scores in scores_by_factor.items()
+                if symbol in scores
+            }
+            if not factor_scores:
+                skipped[symbol] = "no computable factors"
+                continue
+            composite = weighted_composite(factor_scores, scoring.weights)
+            results.append(
+                AssetScore(
+                    symbol=symbol,
+                    composite=composite,
+                    factor_scores=factor_scores,
+                    factor_raw={k: v for k, v in raw.items() if not math.isnan(v)},
+                )
+            )
+
+        results.sort(key=lambda s: s.composite, reverse=True)
+        for i, score in enumerate(results):
+            score.rank = i + 1
+
+        as_of = datetime.now(timezone.utc)
+        if persist:
+            self._persist(session, results, as_of, regime_state.regime.value)
+
+        log.info(
+            "scan complete: %d scored, %d skipped, regime=%s",
+            len(results),
+            len(skipped),
+            regime_state.regime.value,
+        )
+        return ScanResult(
+            as_of=as_of,
+            timeframe=scoring.timeframe,
+            regime=regime_state,
+            scores=results,
+            skipped=skipped,
+        )
+
+    # ------------------------------------------------------------------
+    def _persist(
+        self,
+        session: Session,
+        results: list[AssetScore],
+        as_of: datetime,
+        regime: str,
+    ) -> None:
+        """Write one ScoreSnapshot row per scored asset."""
+        symbol_to_id = {a.symbol: a.id for a in get_active_assets(session)}
+        for score in results:
+            asset_id = symbol_to_id.get(score.symbol)
+            if asset_id is None:
+                continue
+            session.add(
+                ScoreSnapshot(
+                    asset_id=asset_id,
+                    as_of=as_of,
+                    timeframe=self._params.scoring.timeframe,
+                    composite=score.composite,
+                    rank=score.rank,
+                    factor_scores_json=json.dumps(score.factor_scores),
+                    factor_raw_json=json.dumps(score.factor_raw),
+                    regime=regime,
+                )
+            )
+        session.commit()

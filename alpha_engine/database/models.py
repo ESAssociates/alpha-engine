@@ -78,6 +78,33 @@ class OHLCVBar(Base):
     asset: Mapped[Asset] = relationship(back_populates="bars")
 
 
+class ScoreSnapshot(Base):
+    """One asset's scoring result from one universe scan.
+
+    The snapshot history is the raw material for the feedback loop:
+    factor weights get re-estimated from how well past scores predicted
+    subsequent returns.
+    """
+
+    __tablename__ = "score_snapshots"
+    __table_args__ = (
+        Index("ix_scores_asset_ts", "asset_id", "as_of"),
+        Index("ix_scores_ts", "as_of"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True
+    )
+    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), index=True)
+    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    timeframe: Mapped[str] = mapped_column(String(8))
+    composite: Mapped[float] = mapped_column(Float)
+    rank: Mapped[int] = mapped_column(Integer)
+    factor_scores_json: Mapped[str] = mapped_column(Text, default="{}")
+    factor_raw_json: Mapped[str] = mapped_column(Text, default="{}")
+    regime: Mapped[str] = mapped_column(String(16))
+
+
 class IngestionRun(Base):
     """Audit record for one ingestion pipeline execution."""
 

@@ -125,6 +125,32 @@ def cmd_factors(
         typer.echo(f"{factor.name:<12} {value:>16,.4f}   ({direction})")
 
 
+@app.command("scan")
+def cmd_scan(
+    top: int = typer.Option(20, help="How many ranked assets to display"),
+    no_persist: bool = typer.Option(False, "--no-persist", help="Skip writing snapshots"),
+) -> None:
+    """Score the whole universe and print the ranked scoreboard."""
+    from alpha_engine.scoring.engine import ScoringEngine
+
+    init_db()
+    with get_session_factory()() as session:
+        result = ScoringEngine().scan(session, persist=not no_persist)
+
+    typer.echo(f"\nRegime: {result.regime.description}")
+    typer.echo(f"Scored {len(result.scores)} assets, skipped {len(result.skipped)}\n")
+    header = f"{'#':>3}  {'symbol':<8} {'composite':>9}  " + "  ".join(
+        f"{name:>10}" for name in (result.scores[0].factor_scores if result.scores else {})
+    )
+    typer.echo(header)
+    typer.echo("-" * len(header))
+    for score in result.scores[:top]:
+        factor_cols = "  ".join(f"{v:>10.1f}" for v in score.factor_scores.values())
+        typer.echo(f"{score.rank:>3}  {score.symbol:<8} {score.composite:>9.1f}  {factor_cols}")
+    if result.skipped:
+        typer.echo(f"\nSkipped: {', '.join(sorted(result.skipped))}")
+
+
 @app.command("status")
 def cmd_status(limit: int = typer.Option(5, help="Number of runs to show")) -> None:
     """Show the most recent ingestion runs."""

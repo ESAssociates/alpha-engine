@@ -17,7 +17,9 @@ from alpha_engine.config.settings import (
     MarketDataParams,
     MomentumFactorParams,
     Parameters,
+    RegimeParams,
     RetryParams,
+    ScoringParams,
     TrendFactorParams,
     UniverseParams,
     VolatilityFactorParams,
@@ -87,6 +89,18 @@ def params() -> Parameters:
             volatility=VolatilityFactorParams(lookback=30, annualization_days=365),
             liquidity=LiquidityFactorParams(window=30),
         ),
+        scoring=ScoringParams(
+            timeframe="1d",
+            min_history_bars=210,
+            weights={
+                "trend": 0.25,
+                "momentum": 0.25,
+                "volume": 0.15,
+                "volatility": 0.15,
+                "liquidity": 0.20,
+            },
+        ),
+        regime=RegimeParams(symbol="BTC", sma_fast=50, sma_slow=200),
         strategies={},
     )
 

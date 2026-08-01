@@ -94,6 +94,29 @@ factors:
     # Rolling mean daily dollar volume (close * volume).
     window: 30
 
+scoring:
+  # Timeframe the universe scan runs on.
+  timeframe: "1d"
+  # An asset needs this many bars before it can be scored (longest SMA
+  # in the trend factor is 200; margin added for momentum horizons).
+  min_history_bars: 210
+  # Composite weights per factor. Normalized at runtime; if a factor is
+  # missing for an asset, remaining weights are renormalized so the
+  # composite stays comparable across assets.
+  weights:
+    trend: 0.25
+    momentum: 0.25
+    volume: 0.15
+    volatility: 0.15
+    liquidity: 0.20
+
+regime:
+  # BTC market regime from daily SMA structure. The regime never alters
+  # the ranking itself — it gates signal generation (Phase 6).
+  symbol: "BTC"
+  sma_fast: 50
+  sma_slow: 200
+
 strategies:
   # Baseline reference strategy — exists to validate the engine and provide
   # a performance floor. It is NOT a recommendation.
