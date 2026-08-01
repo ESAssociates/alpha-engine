@@ -113,6 +113,51 @@ class WalkforwardParams(BaseModel):
     step_bars: int = Field(ge=1)
 
 
+class TrendFactorParams(BaseModel):
+    """SMA structure periods for the trend factor."""
+
+    sma_short: int = Field(ge=2)
+    sma_mid: int = Field(ge=2)
+    sma_long: int = Field(ge=2)
+
+
+class MomentumFactorParams(BaseModel):
+    """Horizons and vol window for risk-adjusted momentum."""
+
+    horizons: list[int]
+    vol_lookback: int = Field(ge=2)
+
+
+class VolumeFactorParams(BaseModel):
+    """Participation windows for the volume factor."""
+
+    short_window: int = Field(ge=1)
+    long_window: int = Field(ge=2)
+
+
+class VolatilityFactorParams(BaseModel):
+    """Realized-volatility settings."""
+
+    lookback: int = Field(ge=2)
+    annualization_days: int = Field(ge=1)
+
+
+class LiquidityFactorParams(BaseModel):
+    """Dollar-volume window for the liquidity factor."""
+
+    window: int = Field(ge=1)
+
+
+class FactorsParams(BaseModel):
+    """All factor configurations."""
+
+    trend: TrendFactorParams
+    momentum: MomentumFactorParams
+    volume: VolumeFactorParams
+    volatility: VolatilityFactorParams
+    liquidity: LiquidityFactorParams
+
+
 class Parameters(BaseModel):
     """Root of all YAML-defined research parameters."""
 
@@ -122,6 +167,7 @@ class Parameters(BaseModel):
     database: DatabaseParams
     backtest: BacktestParams
     walkforward: WalkforwardParams
+    factors: FactorsParams
     strategies: dict[str, dict] = Field(default_factory=dict)
 
 

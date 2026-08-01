@@ -17,6 +17,7 @@ def test_settings_yaml_loads_and_validates() -> None:
     assert "1d" in params.market_data.backfill_days
     assert params.backtest.risk_per_trade_fraction <= 0.1
     assert "ma_cross" in params.strategies
+    assert params.factors.trend.sma_short < params.factors.trend.sma_long
 
 
 def test_invalid_parameters_rejected() -> None:

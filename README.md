@@ -14,8 +14,8 @@ research; decisions remain human.
 | 1 | Foundation: config, logging, Docker, DB | ✅ |
 | 2 | Market data: CCXT + CoinGecko ingestion, quality checks, universe | ✅ |
 | 3 | Backtesting engine (walk-forward, no lookahead) | ✅ |
-| 4 | Factor library (trend/momentum/volume/volatility/liquidity) | next |
-| 5 | Scoring engine + BTC regime filter | planned |
+| 4 | Factor library (trend/momentum/volume/volatility/liquidity) | ✅ |
+| 5 | Scoring engine + BTC regime filter | next |
 | 6 | Signals + risk module | planned |
 | 7 | Telegram alerts + dashboard | planned |
 
@@ -52,6 +52,7 @@ alpha_engine/
   database/      SQLAlchemy models, engine, repositories
   market_data/   providers, quality checks, universe, ingestion
   backtesting/   event-driven engine, metrics, walk-forward, strategies
+  factors/       independent scoring dimensions + cross-sectional normalizer
   cli.py         command-line entry points
 config/settings.yaml   ALL tunable parameters
 tests/                 pytest suite (no network required)

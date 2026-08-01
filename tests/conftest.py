@@ -12,10 +12,16 @@ from alpha_engine.config.settings import (
     BacktestParams,
     DatabaseParams,
     DataQualityParams,
+    FactorsParams,
+    LiquidityFactorParams,
     MarketDataParams,
+    MomentumFactorParams,
     Parameters,
     RetryParams,
+    TrendFactorParams,
     UniverseParams,
+    VolatilityFactorParams,
+    VolumeFactorParams,
     WalkforwardParams,
 )
 from alpha_engine.database.models import Base
@@ -74,6 +80,13 @@ def params() -> Parameters:
             annualization_days=365,
         ),
         walkforward=WalkforwardParams(train_bars=500, test_bars=125, step_bars=125),
+        factors=FactorsParams(
+            trend=TrendFactorParams(sma_short=20, sma_mid=50, sma_long=200),
+            momentum=MomentumFactorParams(horizons=[30, 90], vol_lookback=30),
+            volume=VolumeFactorParams(short_window=20, long_window=60),
+            volatility=VolatilityFactorParams(lookback=30, annualization_days=365),
+            liquidity=LiquidityFactorParams(window=30),
+        ),
         strategies={},
     )
 

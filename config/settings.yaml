@@ -71,6 +71,29 @@ walkforward:
   # Window advance per fold (== test_bars -> contiguous, non-overlapping).
   step_bars: 125
 
+factors:
+  trend:
+    # SMA structure: price above/below these + their alignment.
+    sma_short: 20
+    sma_mid: 50
+    sma_long: 200
+  momentum:
+    # Multi-horizon risk-adjusted momentum (bars).
+    horizons: [30, 90]
+    vol_lookback: 30
+  volume:
+    # Participation: recent average volume vs baseline average.
+    short_window: 20
+    long_window: 60
+  volatility:
+    # Realized volatility of log returns; LOWER vol scores higher
+    # (risk-adjusted preference among otherwise similar candidates).
+    lookback: 30
+    annualization_days: 365
+  liquidity:
+    # Rolling mean daily dollar volume (close * volume).
+    window: 30
+
 strategies:
   # Baseline reference strategy — exists to validate the engine and provide
   # a performance floor. It is NOT a recommendation.

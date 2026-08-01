@@ -103,6 +103,28 @@ def cmd_backtest(
         typer.echo(f"{label:<20} {value}")
 
 
+@app.command("factors")
+def cmd_factors(
+    symbol: str = typer.Argument(..., help="Asset symbol, e.g. BTC"),
+    timeframe: str = typer.Option("1d", help="Bar timeframe"),
+) -> None:
+    """Print the latest raw factor values for one asset."""
+    from alpha_engine.backtesting.data import load_bars
+    from alpha_engine.config import get_parameters
+    from alpha_engine.factors.registry import build_factors
+
+    init_db()
+    with get_session_factory()() as session:
+        df = load_bars(session, symbol.upper(), timeframe)
+
+    typer.echo(f"\nFactors for {symbol.upper()} {timeframe} ({len(df)} bars)")
+    typer.echo("-" * 48)
+    for factor in build_factors(get_parameters().factors):
+        value = factor.latest(df)
+        direction = "high=good" if factor.higher_is_better else "low=good"
+        typer.echo(f"{factor.name:<12} {value:>16,.4f}   ({direction})")
+
+
 @app.command("status")
 def cmd_status(limit: int = typer.Option(5, help="Number of runs to show")) -> None:
     """Show the most recent ingestion runs."""
