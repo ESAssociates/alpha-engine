@@ -17,6 +17,7 @@ import json
 import math
 from datetime import datetime, timezone
 
+import pandas as pd
 from sqlalchemy.orm import Session
 
 from alpha_engine.backtesting.data import load_bars
@@ -32,6 +33,22 @@ from alpha_engine.scoring.schemas import AssetScore, ScanResult
 from alpha_engine.scoring.strategy_helpers import weighted_composite
 
 log = get_logger(__name__)
+
+
+def _listing_age_days(df: pd.DataFrame) -> int:
+    """Age in days implied by the earliest stored bar.
+
+    Derived from data we already hold rather than an extra API call, so
+    it costs nothing and works identically on every exchange. Note this
+    measures *price history available*, which is the quantity that
+    actually matters for factor reliability — a token listed years ago
+    but only recently traded on our exchange is, for research purposes,
+    genuinely young.
+    """
+    first = df["ts"].iloc[0]
+    if first.tzinfo is None:
+        first = first.tz_localize("UTC")
+    return int((datetime.now(timezone.utc) - first).days)
 
 
 class ScoringEngine:
@@ -69,6 +86,12 @@ class ScoringEngine:
                 continue
             if len(df) < scoring.min_history_bars:
                 skipped[symbol] = f"history {len(df)} < {scoring.min_history_bars} bars"
+                continue
+            age_days = _listing_age_days(df)
+            if age_days < p.universe.min_listing_age_days:
+                skipped[symbol] = (
+                    f"listing age {age_days}d < {p.universe.min_listing_age_days}d minimum"
+                )
                 continue
             pegged, reason = is_pegged(df, p.peg_screen)
             if pegged and symbol != p.regime.symbol:

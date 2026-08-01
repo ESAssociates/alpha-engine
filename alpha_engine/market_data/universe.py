@@ -47,6 +47,10 @@ def filter_universe(
             continue
         if coin.daily_volume_usd < params.min_daily_volume_usd:
             continue
+        # NOTE: listing age is NOT checked here. The listings endpoint does
+        # not return it, so this filter silently passed everything. Age is
+        # now enforced in the scoring engine from actual stored bar history
+        # (see _listing_age_days), which is both free and more meaningful.
         if (
             coin.listing_age_days is not None
             and coin.listing_age_days < params.min_listing_age_days

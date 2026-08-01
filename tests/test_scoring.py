@@ -14,6 +14,8 @@ from alpha_engine.scoring.engine import ScoringEngine
 from alpha_engine.scoring.schemas import Regime
 from alpha_engine.scoring.strategy_helpers import weighted_composite
 
+# Far enough back that seeded history is comfortably older than the
+# default min_listing_age_days; the age test overrides the threshold.
 T0 = datetime(2025, 1, 1, tzinfo=timezone.utc)
 
 
@@ -42,12 +44,13 @@ def test_composite_empty_is_zero() -> None:
 # ---------------------------------------------------------------- end-to-end
 
 
-def seed_asset(session, symbol: str, closes: np.ndarray, volume: float = 1e6):
+def seed_asset(session, symbol: str, closes: np.ndarray, volume: float = 1e6,
+               start: datetime = T0):
     asset = upsert_asset(session, symbol=symbol, name=symbol,
                          market_cap_usd=1e10, market_cap_rank=1, daily_volume_usd=1e9)
     candles = [
         Candle(
-            ts=T0 + timedelta(days=i),
+            ts=start + timedelta(days=i),
             open=float(c), high=float(c) * 1.01, low=float(c) * 0.99,
             close=float(c), volume=volume,
         )
@@ -96,6 +99,37 @@ def test_scan_ranks_uptrend_above_downtrend(session, params) -> None:
         assert set(score.factor_scores) <= {
             "trend", "momentum", "volume", "volatility", "liquidity"
         }
+
+
+def test_scan_skips_young_listings(session, params) -> None:
+    """min_listing_age_days must actually bite (it was dead config before)."""
+    rng = np.random.default_rng(15)
+    n = 80
+    seed_asset(session, "BTC", 100 * 1.01 ** np.arange(n) * (1 + rng.normal(0, 0.003, n)))
+    # NEW has enough bars, but they start only 80 days ago -> too young
+    seed_asset(session, "NEW", 10 * 1.01 ** np.arange(n) * (1 + rng.normal(0, 0.02, n)),
+               start=datetime.now(timezone.utc) - timedelta(days=n))
+    session.commit()
+
+    p = make_scan_params(params)
+    p.universe.min_listing_age_days = 365
+    result = ScoringEngine(p).scan(session, persist=False)
+
+    assert "NEW" in result.skipped
+    assert "listing age" in result.skipped["NEW"]
+    assert all(s.symbol != "NEW" for s in result.scores)
+
+
+def test_scan_keeps_old_enough_listings(session, params) -> None:
+    rng = np.random.default_rng(16)
+    n = 80
+    seed_asset(session, "BTC", 100 * 1.01 ** np.arange(n) * (1 + rng.normal(0, 0.003, n)))
+    session.commit()
+
+    p = make_scan_params(params)
+    p.universe.min_listing_age_days = 30  # T0-based history is far older
+    result = ScoringEngine(p).scan(session, persist=False)
+    assert any(s.symbol == "BTC" for s in result.scores)
 
 
 def test_scan_skips_short_history(session, params) -> None:
