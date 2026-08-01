@@ -3,24 +3,63 @@
 Total cost: ₹0. GitHub runs the scan every 4 hours on their servers; your PC
 stays off. This guide takes ~10 minutes.
 
-## 1. Create a GitHub account and private repo
+## Why a dedicated GitHub account
 
-1. Sign up at https://github.com (free).
-2. Click **+** (top right) → **New repository**.
-3. Name: `alpha-engine`. Visibility: **Private** (your research stays yours).
-4. Do NOT initialize with a README — the repo already exists locally.
+GitHub's free Actions quota (2,000 Linux minutes/month for private repos)
+is **per account, shared across all private repos you own**. This project's
+4-hourly cycle uses ~1,600-1,800 of them. Running it on an account that
+hosts other private projects would starve them, so this project gets its
+own free account and its own full quota.
 
-## 2. Push the code
+## 1. Create the dedicated account and repo
 
-From the `alpha-engine` folder on your PC (Git must be installed —
-https://git-scm.com/download/win):
+1. Sign out of GitHub (or use a private browser window).
+2. Sign up at https://github.com with a **different email** than your other
+   account. Gmail trick: `youraddress+alpha@gmail.com` delivers to the same
+   inbox but counts as a distinct address.
+3. Once signed in as the new account: **+** → **New repository**.
+4. Name `alpha-engine`, visibility **Private**, do NOT add a README.
+
+## 2. Authenticate with a token (avoids account mix-ups)
+
+With two GitHub accounts on one machine, Windows credential caching will
+silently reuse the wrong identity — that is what causes
+`Permission to X denied to Y` (403) errors. A Personal Access Token scoped
+to this repo avoids the ambiguity entirely.
+
+1. Signed in as the NEW account: profile → **Settings** →
+   **Developer settings** → **Personal access tokens** →
+   **Fine-grained tokens** → **Generate new token**.
+2. Repository access: **Only select repositories** → `alpha-engine`.
+3. Permissions: **Contents = Read and write**, **Workflows = Read and write**.
+4. Generate, then copy the token (shown once).
+
+Clear any stale credential first:
 
 ```powershell
-git remote add origin https://github.com/<YOUR_USERNAME>/alpha-engine.git
+cmdkey /list | findstr github          # see if one is cached
+cmdkey /delete:LegacyGeneric:target=git:https://github.com
+```
+
+## 3. Push the code
+
+From the `alpha-engine` folder (Git required —
+https://git-scm.com/download/win). Replace `NEWUSER` and `TOKEN`:
+
+```powershell
+git remote set-url origin https://NEWUSER:TOKEN@github.com/NEWUSER/alpha-engine.git
 git push -u origin main
 ```
 
-Git will open a browser window to sign in the first time.
+Verify the identity that actually pushed:
+
+```powershell
+git remote -v
+git log -1 --format="%an <%ae>"
+```
+
+Note: the token sits in `.git/config`, which is local-only and never
+pushed. To rotate it later, re-run `git remote set-url` with a new token.
 
 ## 3. Enable the workflows
 
@@ -55,7 +94,7 @@ default to **Kraken**. To change: Settings → Secrets and variables → Actions
 **Variables** tab → new variable `EXCHANGE_ID` (e.g. `coinbase`). Your local
 runs still use whatever `.env` says — the two are independent.
 
-## Free-tier budget (private repo: 2,000 Actions minutes/month)
+## Free-tier budget (this account's own 2,000 Actions minutes/month)
 
 | Item | Estimate |
 |------|----------|
@@ -63,9 +102,13 @@ runs still use whatever `.env` says — the two are independent.
 | CI per push (~3 min) | ~30–90 min/month |
 | Headroom | ~300 min |
 
-If the budget gets tight: raise the cron interval to every 6h
-(`0 */6 * * *` in `.github/workflows/scan.yml`) — for daily/4h swing
-research this loses nothing meaningful.
+If the budget gets tight: raise the cron interval to every 6h or 12h
+(`17 */6 * * *` or `17 */12 * * *` in `.github/workflows/scan.yml`) — for
+daily/4h swing research this loses nothing meaningful, since signals form
+on completed daily closes.
+
+Check usage anytime: Settings → Billing and plans → Plans and usage →
+Actions minutes.
 
 ## How data persists without a server
 
