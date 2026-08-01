@@ -3,8 +3,8 @@
 from datetime import timedelta
 
 from alpha_engine.market_data.quality import has_blocking_errors, validate_series
-from alpha_engine.market_data.schemas import Candle, IssueSeverity
-from tests.conftest import T0, make_candles
+from alpha_engine.market_data.schemas import IssueSeverity
+from tests.conftest import make_candles
 
 
 def test_clean_series_passes(params) -> None:
@@ -41,7 +41,7 @@ def test_small_gap_tolerated(params) -> None:
 
 def test_duplicate_timestamp_is_error(params) -> None:
     candles = make_candles(5)
-    dup = candles + [candles[-1]]
+    dup = [*candles, candles[-1]]
     issues = validate_series(dup, "1d", params.data_quality, now=candles[-1].ts + timedelta(days=1))
     assert any(i.code == "DUPLICATE_TS" and i.severity is IssueSeverity.ERROR for i in issues)
     assert has_blocking_errors(issues)
@@ -58,7 +58,7 @@ def test_ohlc_invariant_violation_is_error(params) -> None:
 def test_return_outlier_flagged(params) -> None:
     candles = make_candles(5)
     spiked = candles[3].model_copy(update={"close": candles[2].close * 3.0, "high": candles[2].close * 3.1})
-    series = candles[:3] + [spiked] + candles[4:]
+    series = [*candles[:3], spiked, *candles[4:]]
     issues = validate_series(series, "1d", params.data_quality, now=candles[-1].ts + timedelta(days=1))
     assert any(i.code == "OUTLIER_RETURN" for i in issues)
 

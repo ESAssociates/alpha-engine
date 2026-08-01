@@ -1,0 +1,78 @@
+# Scheduled market scan — the free "server".
+#
+# Every 4 hours GitHub runs ingestion on their machines. The SQLite database
+# persists between runs via the Actions cache, so each run is incremental.
+# When Phase 6/7 land, this same workflow will also run scoring + signals and
+# send full Telegram alerts; today it ingests data and pings run status.
+#
+# Setup (see docs/DEPLOYMENT_GITHUB.md):
+#   - Repo secrets (optional): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+#   - Repo variable  (optional): EXCHANGE_ID  (default: kraken — GitHub's
+#     runners are US-based and Binance blocks US IPs)
+name: Scheduled scan
+
+on:
+  schedule:
+    - cron: "17 */4 * * *"   # every 4h; :17 avoids the top-of-hour rush delay
+  workflow_dispatch: {}       # allows manual "Run workflow" button
+
+concurrency:
+  group: scan
+  cancel-in-progress: false   # never kill a running ingestion
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    env:
+      DATABASE_URL: sqlite:///data/alpha_engine.sqlite3
+      EXCHANGE_ID: ${{ vars.EXCHANGE_ID || 'kraken' }}
+      LOG_LEVEL: INFO
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: pip install -e .
+
+      - name: Restore market database
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: market-db-${{ github.run_id }}
+          restore-keys: market-db-
+
+      - name: Ingest
+        id: ingest
+        run: |
+          mkdir -p data
+          alpha init-db
+          alpha ingest | tee ingest.out
+          echo "summary=$(tail -1 ingest.out)" >> "$GITHUB_OUTPUT"
+
+      - name: Save market database
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: market-db-${{ github.run_id }}
+
+      - name: Telegram status ping
+        if: always()
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "Telegram secrets not configured; skipping ping."
+            exit 0
+          fi
+          STATUS="${{ job.status }}"
+          SUMMARY="${{ steps.ingest.outputs.summary }}"
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            -d chat_id="${CHAT_ID}" \
+            -d text="Alpha Engine scan: ${STATUS}. ${SUMMARY}" > /dev/null

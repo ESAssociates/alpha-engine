@@ -7,7 +7,7 @@ the first risk-management decision of the whole platform.
 
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 from alpha_engine.config.settings import UniverseParams
 from alpha_engine.core.logging import get_logger

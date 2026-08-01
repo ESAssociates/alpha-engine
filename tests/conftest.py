@@ -9,8 +9,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from alpha_engine.config.settings import (
-    DataQualityParams,
     DatabaseParams,
+    DataQualityParams,
     MarketDataParams,
     Parameters,
     RetryParams,

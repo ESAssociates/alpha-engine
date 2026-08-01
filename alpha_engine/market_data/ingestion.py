@@ -140,7 +140,7 @@ class IngestionService:
                 processed += 1
                 session.commit()  # commit per asset: partial progress survives crashes
             run.status = "success"
-        except Exception as exc:  # noqa: BLE001 — audit row must always be finalized
+        except Exception as exc:
             run.status = "failed"
             run.detail = str(exc)
             log.exception("ingestion run failed")

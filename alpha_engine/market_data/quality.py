@@ -10,8 +10,9 @@ All thresholds come from ``config/settings.yaml`` (data_quality section).
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Sequence
+from itertools import pairwise
 
 from alpha_engine.config.settings import DataQualityParams
 from alpha_engine.market_data.schemas import Candle, IssueSeverity, QualityIssue
@@ -77,7 +78,7 @@ def validate_series(
 def _check_ordering_and_duplicates(candles: Sequence[Candle]) -> list[QualityIssue]:
     """Series must be strictly ascending — duplicates corrupt factor math."""
     issues: list[QualityIssue] = []
-    for prev, curr in zip(candles, candles[1:]):
+    for prev, curr in pairwise(candles):
         if curr.ts == prev.ts:
             issues.append(
                 QualityIssue(
@@ -104,7 +105,7 @@ def _check_gaps(
 ) -> list[QualityIssue]:
     """Flag runs of missing bars longer than the configured tolerance."""
     issues: list[QualityIssue] = []
-    for prev, curr in zip(candles, candles[1:]):
+    for prev, curr in pairwise(candles):
         if curr.ts <= prev.ts:
             continue  # handled by ordering check
         missing = int((curr.ts - prev.ts) / delta) - 1
@@ -144,7 +145,7 @@ def _check_return_outliers(
 ) -> list[QualityIssue]:
     """Flag single-bar log returns beyond the configured bound."""
     issues: list[QualityIssue] = []
-    for prev, curr in zip(candles, candles[1:]):
+    for prev, curr in pairwise(candles):
         if prev.close <= 0 or curr.close <= 0:
             continue  # positive-price constraint enforced by schema
         log_ret = abs(math.log(curr.close / prev.close))

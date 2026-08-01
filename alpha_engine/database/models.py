@@ -50,7 +50,7 @@ class Asset(Base):
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
-    bars: Mapped[list["OHLCVBar"]] = relationship(back_populates="asset")
+    bars: Mapped[list[OHLCVBar]] = relationship(back_populates="asset")
 
     def __repr__(self) -> str:
         return f"<Asset {self.symbol} rank={self.market_cap_rank}>"

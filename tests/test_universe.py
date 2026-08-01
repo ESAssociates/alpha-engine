@@ -5,17 +5,17 @@ from alpha_engine.market_data.universe import bases_from_symbols, filter_univers
 
 
 def listing(**kw) -> CoinListing:
-    base = dict(
-        coingecko_id="bitcoin",
-        symbol="BTC",
-        name="Bitcoin",
-        market_cap_usd=1e12,
-        market_cap_rank=1,
-        daily_volume_usd=2e10,
-        is_stablecoin=False,
-        is_wrapped=False,
-        listing_age_days=5000,
-    )
+    base = {
+        "coingecko_id": "bitcoin",
+        "symbol": "BTC",
+        "name": "Bitcoin",
+        "market_cap_usd": 1e12,
+        "market_cap_rank": 1,
+        "daily_volume_usd": 2e10,
+        "is_stablecoin": False,
+        "is_wrapped": False,
+        "listing_age_days": 5000,
+    }
     base.update(kw)
     return CoinListing(**base)
 
