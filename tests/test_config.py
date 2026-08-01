@@ -1,0 +1,22 @@
+"""Config loading: the real settings.yaml must always be valid."""
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from alpha_engine.config.settings import Parameters, load_parameters
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_settings_yaml_loads_and_validates() -> None:
+    params = load_parameters(REPO_ROOT / "config" / "settings.yaml")
+    assert params.universe.max_rank >= 1
+    assert params.data_quality.max_abs_log_return > 0
+    assert "1d" in params.market_data.backfill_days
+
+
+def test_invalid_parameters_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Parameters.model_validate({"market_data": {}, "universe": {}, "data_quality": {}, "database": {}})

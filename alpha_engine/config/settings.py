@@ -1,0 +1,134 @@
+"""Two-tier configuration.
+
+Tier 1 — ``AppSettings``: secrets and environment-specific values, loaded
+from environment variables / ``.env`` via pydantic-settings.
+
+Tier 2 — ``Parameters``: research and pipeline parameters, loaded from
+``config/settings.yaml`` and validated by Pydantic models. Code must never
+hard-code a threshold; it must read it from here.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# ----------------------------------------------------------------------
+# Tier 1: environment / secrets
+# ----------------------------------------------------------------------
+
+
+class AppSettings(BaseSettings):
+    """Environment-driven settings. Values come from env vars or `.env`."""
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    database_url: str = "sqlite:///data/alpha_engine.sqlite3"
+    redis_url: str = "redis://localhost:6379/0"
+
+    coingecko_api_key: str = ""
+    exchange_id: str = "binance"
+    exchange_api_key: str = ""
+    exchange_api_secret: str = ""
+
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
+    environment: str = "development"
+    log_level: str = "INFO"
+
+
+# ----------------------------------------------------------------------
+# Tier 2: research parameters (YAML)
+# ----------------------------------------------------------------------
+
+
+class RetryParams(BaseModel):
+    """Retry/backoff policy for external API calls."""
+
+    max_attempts: int = Field(ge=1)
+    backoff_base_seconds: float = Field(gt=0)
+    backoff_max_seconds: float = Field(gt=0)
+
+
+class MarketDataParams(BaseModel):
+    """Ingestion cadence and depth."""
+
+    timeframes: list[str]
+    fetch_limit: int = Field(ge=1, le=1500)
+    backfill_days: dict[str, int]
+    requests_per_minute: int = Field(ge=1)
+    retry: RetryParams
+
+
+class UniverseParams(BaseModel):
+    """Asset inclusion filters. An asset must pass ALL filters."""
+
+    min_market_cap_usd: float = Field(ge=0)
+    min_daily_volume_usd: float = Field(ge=0)
+    min_listing_age_days: int = Field(ge=0)
+    max_rank: int = Field(ge=1)
+    quote_currency: str
+    exclude_stablecoins: bool
+    exclude_wrapped: bool
+    blacklist: list[str]
+
+
+class DataQualityParams(BaseModel):
+    """Thresholds for the data-quality validators."""
+
+    max_gap_bars: int = Field(ge=0)
+    max_abs_log_return: float = Field(gt=0)
+    staleness_intervals: int = Field(ge=1)
+    enforce_ohlc_invariants: bool
+
+
+class DatabaseParams(BaseModel):
+    """Database write tuning."""
+
+    upsert_chunk_size: int = Field(ge=1)
+
+
+class Parameters(BaseModel):
+    """Root of all YAML-defined research parameters."""
+
+    market_data: MarketDataParams
+    universe: UniverseParams
+    data_quality: DataQualityParams
+    database: DatabaseParams
+
+
+def _default_yaml_path() -> Path:
+    """Locate config/settings.yaml relative to the repo root."""
+    return Path(__file__).resolve().parents[2] / "config" / "settings.yaml"
+
+
+def load_parameters(path: Path | None = None) -> Parameters:
+    """Load and validate parameters from a YAML file.
+
+    Args:
+        path: Optional explicit path; defaults to ``config/settings.yaml``.
+
+    Returns:
+        Validated :class:`Parameters` instance.
+    """
+    yaml_path = path or _default_yaml_path()
+    with open(yaml_path, encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    return Parameters.model_validate(raw)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> AppSettings:
+    """Singleton accessor for environment settings."""
+    return AppSettings()
+
+
+@lru_cache(maxsize=1)
+def get_parameters() -> Parameters:
+    """Singleton accessor for YAML parameters."""
+    return load_parameters()

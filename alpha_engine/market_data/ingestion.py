@@ -1,0 +1,161 @@
+"""Ingestion orchestrator: universe sync + OHLCV backfill/update.
+
+Flow per run:
+    1. Pull top-N listings (CoinGecko) and exchange symbols (ccxt).
+    2. Filter to the research universe (config-driven).
+    3. Upsert assets; deactivate assets that fell out of the universe.
+    4. For each asset x timeframe: fetch new candles since the last
+       stored bar (or configured backfill depth), validate quality,
+       store clean data, log issues.
+    5. Record an IngestionRun audit row.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from alpha_engine.config import Parameters, get_parameters
+from alpha_engine.core.exceptions import ProviderError
+from alpha_engine.core.logging import get_logger
+from alpha_engine.database.models import Asset, IngestionRun
+from alpha_engine.database.repository import latest_bar_ts, upsert_asset, upsert_bars
+from alpha_engine.market_data.base import ListingsProvider, OHLCVProvider
+from alpha_engine.market_data.quality import has_blocking_errors, validate_series
+from alpha_engine.market_data.universe import bases_from_symbols, filter_universe
+
+log = get_logger(__name__)
+
+
+class IngestionService:
+    """Coordinates providers, validation, and persistence."""
+
+    def __init__(
+        self,
+        ohlcv_provider: OHLCVProvider,
+        listings_provider: ListingsProvider,
+        params: Parameters | None = None,
+    ) -> None:
+        self._ohlcv = ohlcv_provider
+        self._listings = listings_provider
+        self._params = params or get_parameters()
+
+    # ------------------------------------------------------------------
+    def sync_universe(self, session: Session) -> list[Asset]:
+        """Refresh the asset universe from listings + exchange symbols."""
+        uni = self._params.universe
+        listings = self._listings.top_coins(uni.max_rank)
+        symbols = self._ohlcv.list_symbols(uni.quote_currency)
+        tradeable = bases_from_symbols(symbols)
+        kept = filter_universe(listings, uni, tradeable_bases=tradeable)
+
+        active_symbols: set[str] = set()
+        assets: list[Asset] = []
+        for coin in kept:
+            asset = upsert_asset(
+                session,
+                symbol=coin.symbol,
+                name=coin.name,
+                coingecko_id=coin.coingecko_id,
+                exchange_symbol=f"{coin.symbol}/{uni.quote_currency}",
+                market_cap_usd=coin.market_cap_usd,
+                market_cap_rank=coin.market_cap_rank,
+                daily_volume_usd=coin.daily_volume_usd,
+            )
+            asset.is_active = True
+            active_symbols.add(coin.symbol)
+            assets.append(asset)
+
+        # Deactivate (never delete — history stays) assets out of universe.
+        for asset in session.scalars(select(Asset).where(Asset.is_active.is_(True))):
+            if asset.symbol not in active_symbols:
+                asset.is_active = False
+                log.info("deactivated %s (left universe)", asset.symbol)
+
+        session.flush()
+        return assets
+
+    # ------------------------------------------------------------------
+    def ingest_asset(self, session: Session, asset: Asset, timeframe: str) -> tuple[int, int]:
+        """Fetch, validate, and store candles for one asset/timeframe.
+
+        Returns:
+            (bars_written, quality_issue_count)
+        """
+        md = self._params.market_data
+        since = latest_bar_ts(session, asset.id, timeframe)
+        if since is None:
+            backfill = md.backfill_days.get(timeframe, 0)
+            since = datetime.now(timezone.utc) - timedelta(days=backfill)
+
+        candles = self._ohlcv.fetch_ohlcv(
+            asset.exchange_symbol, timeframe, since=since, limit=md.fetch_limit
+        )
+        # Drop the (possibly still-forming) last candle: incomplete bars
+        # must never enter the research database.
+        if candles:
+            candles = candles[:-1]
+        if not candles:
+            return 0, 0
+
+        issues = validate_series(candles, timeframe, self._params.data_quality)
+        for issue in issues:
+            log.warning("%s %s [%s] %s", asset.symbol, timeframe, issue.code, issue.message)
+        if has_blocking_errors(issues):
+            log.error("%s %s: blocking quality errors, series NOT stored", asset.symbol, timeframe)
+            return 0, len(issues)
+
+        written = upsert_bars(
+            session,
+            asset.id,
+            timeframe,
+            candles,
+            chunk_size=self._params.database.upsert_chunk_size,
+        )
+        return written, len(issues)
+
+    # ------------------------------------------------------------------
+    def run(self, session: Session) -> IngestionRun:
+        """Execute a full ingestion cycle and record the audit row."""
+        run = IngestionRun(started_at=datetime.now(timezone.utc))
+        session.add(run)
+        session.flush()
+
+        total_bars = 0
+        total_issues = 0
+        processed = 0
+        try:
+            assets = self.sync_universe(session)
+            for asset in assets:
+                for timeframe in self._params.market_data.timeframes:
+                    try:
+                        written, issues = self.ingest_asset(session, asset, timeframe)
+                        total_bars += written
+                        total_issues += issues
+                    except ProviderError as exc:
+                        total_issues += 1
+                        log.error("provider failure %s %s: %s", asset.symbol, timeframe, exc)
+                processed += 1
+                session.commit()  # commit per asset: partial progress survives crashes
+            run.status = "success"
+        except Exception as exc:  # noqa: BLE001 — audit row must always be finalized
+            run.status = "failed"
+            run.detail = str(exc)
+            log.exception("ingestion run failed")
+        finally:
+            run.assets_processed = processed
+            run.bars_written = total_bars
+            run.quality_issues = total_issues
+            run.finished_at = datetime.now(timezone.utc)
+            session.commit()
+
+        log.info(
+            "ingestion %s: %d assets, %d bars, %d issues",
+            run.status,
+            processed,
+            total_bars,
+            total_issues,
+        )
+        return run

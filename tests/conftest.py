@@ -1,0 +1,84 @@
+"""Shared fixtures: in-memory DB, config params, candle factories."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from alpha_engine.config.settings import (
+    DataQualityParams,
+    DatabaseParams,
+    MarketDataParams,
+    Parameters,
+    RetryParams,
+    UniverseParams,
+)
+from alpha_engine.database.models import Base
+from alpha_engine.market_data.schemas import Candle
+
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture()
+def session() -> Session:
+    """Fresh in-memory SQLite session per test."""
+    engine = create_engine("sqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
+    with factory() as s:
+        yield s
+
+
+@pytest.fixture()
+def params() -> Parameters:
+    """Deterministic parameters independent of settings.yaml."""
+    return Parameters(
+        market_data=MarketDataParams(
+            timeframes=["1d"],
+            fetch_limit=1000,
+            backfill_days={"1d": 30},
+            requests_per_minute=1000,
+            retry=RetryParams(
+                max_attempts=1, backoff_base_seconds=0.01, backoff_max_seconds=0.02
+            ),
+        ),
+        universe=UniverseParams(
+            min_market_cap_usd=100_000_000,
+            min_daily_volume_usd=10_000_000,
+            min_listing_age_days=90,
+            max_rank=300,
+            quote_currency="USDT",
+            exclude_stablecoins=True,
+            exclude_wrapped=True,
+            blacklist=["USDT", "WBTC"],
+        ),
+        data_quality=DataQualityParams(
+            max_gap_bars=3,
+            max_abs_log_return=0.60,
+            staleness_intervals=2,
+            enforce_ohlc_invariants=True,
+        ),
+        database=DatabaseParams(upsert_chunk_size=1000),
+    )
+
+
+def make_candles(
+    n: int,
+    start: datetime = T0,
+    step: timedelta = timedelta(days=1),
+    price: float = 100.0,
+    drift: float = 1.0,
+) -> list[Candle]:
+    """Build a clean synthetic candle series."""
+    out: list[Candle] = []
+    p = price
+    for i in range(n):
+        ts = start + step * i
+        out.append(
+            Candle(ts=ts, open=p, high=p * 1.02, low=p * 0.98, close=p * 1.001, volume=1_000.0)
+        )
+        p = p * 1.001 * (1 + (drift - 1) / max(n, 1))
+    return out

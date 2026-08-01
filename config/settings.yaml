@@ -1,0 +1,49 @@
+# =====================================================================
+# Alpha Engine — tunable parameters.
+# Every threshold used anywhere in code lives HERE, never in code.
+# =====================================================================
+
+market_data:
+  # Timeframes ingested per asset. Daily drives universe scoring;
+  # 4h drives swing-trade entries (Phase 4+).
+  timeframes: ["1d", "4h"]
+  # Bars fetched per request (ccxt caps vary; 1000 is safe for binance).
+  fetch_limit: 1000
+  # How far back to backfill on first ingestion, per timeframe.
+  backfill_days:
+    "1d": 1460    # 4 years — enough for regime analysis across cycles
+    "4h": 365
+  # Hard ceiling on API requests per minute (client-side throttle).
+  requests_per_minute: 50
+  retry:
+    max_attempts: 5
+    backoff_base_seconds: 1.0
+    backoff_max_seconds: 30.0
+
+universe:
+  # Inclusion filters. An asset must pass ALL of them.
+  min_market_cap_usd: 100_000_000      # avoid illiquid microcaps
+  min_daily_volume_usd: 10_000_000     # tradeable size for swing positions
+  min_listing_age_days: 90             # enough history to compute factors
+  max_rank: 300                        # top-N by market cap considered
+  quote_currency: "USDT"               # pair quote used on the exchange
+  exclude_stablecoins: true
+  exclude_wrapped: true
+  # Symbols always excluded (leveraged tokens, known rebases, etc.)
+  blacklist: ["USDT", "USDC", "DAI", "TUSD", "FDUSD", "USDE", "WBTC", "WETH", "STETH", "WSTETH", "WBETH", "CBBTC"]
+
+data_quality:
+  # Max consecutive missing bars tolerated before an asset is flagged.
+  max_gap_bars: 3
+  # A bar-to-bar |log return| above this is flagged as an outlier
+  # (0.60 ≈ +82% / -45% in one bar — near-certain data error on majors,
+  # legitimate but review-worthy on small caps).
+  max_abs_log_return: 0.60
+  # Bars older than this many intervals mark the series stale.
+  staleness_intervals: 2
+  # Reject bars violating OHLC invariants (high >= low etc.) outright.
+  enforce_ohlc_invariants: true
+
+database:
+  # Batch size for bulk upserts.
+  upsert_chunk_size: 5000

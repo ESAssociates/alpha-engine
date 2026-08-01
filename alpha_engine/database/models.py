@@ -1,0 +1,93 @@
+"""SQLAlchemy ORM models for the market-data core.
+
+Design notes:
+- ``OHLCVBar`` uses a composite unique key (asset, timeframe, ts) so
+  re-ingestion is idempotent via upsert.
+- Timestamps are stored as timezone-aware UTC datetimes. All pipeline
+  code must operate in UTC; conversion to local time is a display concern.
+- ``IngestionRun`` is the audit trail: every pipeline run records what it
+  fetched and what quality issues it found. Institutional research is
+  reproducible research.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    """Declarative base for all ORM models."""
+
+
+class Asset(Base):
+    """A tradeable asset in the research universe."""
+
+    __tablename__ = "assets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32), unique=True, index=True)  # e.g. "BTC"
+    name: Mapped[str] = mapped_column(String(128), default="")
+    coingecko_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    exchange_symbol: Mapped[str] = mapped_column(String(64), default="")  # e.g. "BTC/USDT"
+    market_cap_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    market_cap_rank: Mapped[int] = mapped_column(Integer, default=0)
+    daily_volume_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    bars: Mapped[list["OHLCVBar"]] = relationship(back_populates="asset")
+
+    def __repr__(self) -> str:
+        return f"<Asset {self.symbol} rank={self.market_cap_rank}>"
+
+
+class OHLCVBar(Base):
+    """A single OHLCV candle for an asset at a given timeframe."""
+
+    __tablename__ = "ohlcv_bars"
+    __table_args__ = (
+        UniqueConstraint("asset_id", "timeframe", "ts", name="uq_ohlcv_asset_tf_ts"),
+        Index("ix_ohlcv_asset_tf_ts", "asset_id", "timeframe", "ts"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), index=True)
+    timeframe: Mapped[str] = mapped_column(String(8))  # "1d", "4h", ...
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True))  # bar OPEN time, UTC
+    open: Mapped[float] = mapped_column(Float)
+    high: Mapped[float] = mapped_column(Float)
+    low: Mapped[float] = mapped_column(Float)
+    close: Mapped[float] = mapped_column(Float)
+    volume: Mapped[float] = mapped_column(Float)
+
+    asset: Mapped[Asset] = relationship(back_populates="bars")
+
+
+class IngestionRun(Base):
+    """Audit record for one ingestion pipeline execution."""
+
+    __tablename__ = "ingestion_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="running")  # running|success|failed
+    assets_processed: Mapped[int] = mapped_column(Integer, default=0)
+    bars_written: Mapped[int] = mapped_column(Integer, default=0)
+    quality_issues: Mapped[int] = mapped_column(Integer, default=0)
+    detail: Mapped[str] = mapped_column(Text, default="")
