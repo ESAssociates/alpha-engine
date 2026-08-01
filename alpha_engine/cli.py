@@ -238,19 +238,78 @@ def cmd_run_cycle(
 def cmd_report(
     out: str = typer.Option("report.html", help="Output HTML file path"),
     top: int = typer.Option(30, help="Scoreboard depth"),
+    email: bool = typer.Option(False, "--email", help="Also send the report by email"),
 ) -> None:
-    """Write the self-contained HTML research report."""
+    """Write the detailed HTML research report, optionally emailing it."""
     from pathlib import Path
 
+    from alpha_engine.config import get_parameters
     from alpha_engine.dashboard.report import render_report
+    from alpha_engine.notifications.email import EmailNotifier
     from alpha_engine.scoring.engine import ScoringEngine
+    from alpha_engine.signals.generator import SignalGenerator
 
+    params = get_parameters()
     init_db()
     with get_session_factory()() as session:
         scan = ScoringEngine().scan(session, persist=False)
-        html = render_report(session, scan, top=top)
+        generator = SignalGenerator()
+        signals = generator.generate(session, scan)
+        watchlist = generator.watchlist(session, scan)
+        html = render_report(
+            session, scan, signals, watchlist,
+            starting_capital=params.risk.paper_capital_usd, top=top,
+        )
     Path(out).write_text(html, encoding="utf-8")
     typer.echo(f"report written to {out}")
+
+    if email:
+        subject = (
+            f"Alpha Engine — {scan.regime.regime.value.upper()} regime, "
+            f"{len(signals)} signal(s), {len(scan.scores)} assets scored"
+        )
+        sent = EmailNotifier().send_html(subject, html)
+        typer.echo("report emailed" if sent else "email not configured or failed")
+
+
+@app.command("performance")
+def cmd_performance() -> None:
+    """Print paper-ledger performance, including week-by-week results."""
+    from alpha_engine.config import get_parameters
+    from alpha_engine.reporting.performance import compute_performance
+
+    init_db()
+    with get_session_factory()() as session:
+        perf = compute_performance(session, get_parameters().risk.paper_capital_usd)
+
+    typer.echo(f"\nPaper ledger — {perf.n_closed} closed, {perf.n_open} open")
+    typer.echo("-" * 52)
+    if perf.n_closed == 0:
+        typer.echo("No closed trades yet.")
+        return
+    pf = "inf" if perf.profit_factor == float("inf") else f"{perf.profit_factor:.2f}"
+    for label, value in [
+        ("Total PnL", f"${perf.total_pnl_usd:,.2f} ({perf.return_pct:+.2f}%)"),
+        ("Win rate", f"{perf.win_rate:.0%}"),
+        ("Profit factor", pf),
+        ("Expectancy", f"${perf.expectancy_usd:,.2f} ({perf.expectancy_r:+.2f}R)"),
+        ("Avg winner/loser", f"${perf.avg_winner_usd:,.2f} / ${perf.avg_loser_usd:,.2f}"),
+        ("Max drawdown", f"{perf.max_drawdown_pct:.1f}%"),
+        ("Avg bars held", f"{perf.avg_bars_held:.1f}"),
+    ]:
+        typer.echo(f"{label:<20} {value}")
+
+    if perf.weekly:
+        typer.echo("\nweek        closed  pnl        cumulative")
+        for w in perf.weekly:
+            typer.echo(
+                f"{w.week:<11} {w.n_closed:>6}  ${w.pnl_usd:>8,.2f}  ${w.cumulative_pnl_usd:>10,.2f}"
+            )
+    if not perf.sample_is_meaningful:
+        typer.echo(
+            f"\nNote: {perf.n_closed} trades is too small a sample to judge the "
+            f"strategy. Treat these as a record, not evidence."
+        )
 
 
 @app.command("status")

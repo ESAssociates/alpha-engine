@@ -87,7 +87,36 @@ summary line, and one complete trade card per qualified signal. The HTML
 research report is attached to every run under Actions → the run →
 Artifacts → `research-report`.
 
-## 5. Exchange choice for cloud runs
+## 5. Weekly email report (Gmail)
+
+The weekly workflow emails the full research report every Sunday: regime,
+signals, watchlist, paper-trading performance week by week, the ranked
+scoreboard, and the audit trail of every exclusion.
+
+Gmail requires an **App Password** — your normal password will not work:
+
+1. Enable 2-Step Verification at https://myaccount.google.com/security
+2. Same page → **App passwords** → create one named "alpha-engine"
+3. Copy the 16-character password (spaces don't matter)
+
+Add these repo secrets (Settings → Secrets and variables → Actions):
+
+| Secret | Value |
+|--------|-------|
+| `SMTP_HOST` | `smtp.gmail.com` |
+| `SMTP_PORT` | `465` |
+| `SMTP_USER` | your Gmail address |
+| `SMTP_PASSWORD` | the 16-character App Password |
+| `EMAIL_TO` | where to send the report |
+
+Test it immediately: Actions → **Weekly report** → Run workflow.
+
+To change cadence, edit the cron in `.github/workflows/weekly-report.yml`
+(`30 18 * * 0` = Sundays 18:30 UTC; `30 18 * * *` would be daily).
+
+Locally: `alpha report --email` after filling the same values in `.env`.
+
+## 6. Exchange choice for cloud runs
 
 GitHub's runners are US-based and Binance blocks US IPs, so cloud scans
 default to **Kraken**. To change: Settings → Secrets and variables → Actions →

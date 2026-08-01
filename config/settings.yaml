@@ -167,15 +167,23 @@ signals:
   watchlist_min_composite: 70
 
 liquidity_gate:
-  # Liquidity is scored as a factor, but capacity is a HARD constraint:
-  # a great setup you cannot enter or exit at a sane price is not a trade.
+  # Two DIFFERENT liquidity questions, answered with different data:
+  #
+  #   "Is this asset liquid?"  -> global turnover, already enforced
+  #      upstream by universe.min_daily_volume_usd (CoinGecko, $10m).
+  #   "Can I execute HERE?"    -> this gate, measured on OUR exchange's
+  #      own volume for the specific pair we would trade.
+  #
+  # Venue volume is a fraction of global volume (Kraken's TRX/USD book is
+  # a sliver of TRX's worldwide turnover), so the floor below is only a
+  # dead-listing check. Real capacity control is the participation cap.
   enabled: true
   # Bars used to measure average daily dollar volume (close x volume).
   lookback_bars: 30
-  # Absolute floor. Below this an asset is not researchable at any size.
-  min_adv_usd: 5_000_000
-  # Position may not exceed this share of ADV. Institutional desks work
-  # in low single digits; at 1% a full exit is a small part of one day.
+  # Dead-listing floor on VENUE volume. Not a liquidity opinion.
+  min_adv_usd: 250_000
+  # Position may not exceed this share of venue ADV. At 1%, a full exit
+  # is a small part of one day's trading even if liquidity halves.
   max_participation_fraction: 0.01
 
 data_gate:

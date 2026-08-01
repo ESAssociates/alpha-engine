@@ -66,11 +66,32 @@ def test_cycle_is_idempotent_for_open_positions(session, params) -> None:
 def test_cycle_report_renders(session, params) -> None:
     from alpha_engine.dashboard.report import render_report
     from alpha_engine.scoring.engine import ScoringEngine
+    from alpha_engine.signals.generator import SignalGenerator
 
     seed_bull(session)
     p = make_scan_params(params)
+    p.signals.min_composite = {"bull": 0.0, "neutral": 0.0, "bear": 101.0}
     scan = ScoringEngine(p).scan(session, persist=False)
-    html = render_report(session, scan)
-    assert "<html" in html and "Scoreboard" in html
-    assert "AAA" in html or "BTC" in html
+    signals = SignalGenerator(p).generate(session, scan)
+    html = render_report(session, scan, signals, [], starting_capital=10_000.0)
+
+    assert "<html" in html
+    for section in ["Market regime", "Signals", "Paper-trading performance",
+                    "Scoreboard", "Excluded this scan"]:
+        assert section in html, f"missing section: {section}"
     assert "not financial advice" in html
+    assert "AAA" in html or "BTC" in html
+
+
+def test_report_states_small_sample_caveat(session, params) -> None:
+    """A report showing 1 trade must say the sample proves nothing."""
+    from alpha_engine.dashboard.report import render_report
+    from alpha_engine.scoring.engine import ScoringEngine
+    from tests.test_performance import add_trade
+
+    seed_bull(session)
+    add_trade(session, "AAA", 250.0)
+    p = make_scan_params(params)
+    scan = ScoringEngine(p).scan(session, persist=False)
+    html = render_report(session, scan, [], [], starting_capital=10_000.0)
+    assert "too small to conclude" in html

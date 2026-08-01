@@ -38,6 +38,13 @@ class AppSettings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
 
+    # Email reporting (SMTP). Gmail: smtp.gmail.com:465 with an app password.
+    smtp_host: str = ""
+    smtp_port: int = 465
+    smtp_user: str = ""
+    smtp_password: str = ""
+    email_to: str = ""
+
     environment: str = "development"
     log_level: str = "INFO"
 

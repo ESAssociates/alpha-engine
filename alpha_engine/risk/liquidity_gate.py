@@ -1,14 +1,19 @@
 """Capacity constraints: can this position actually be traded?
 
-Liquidity appears twice in this platform, deliberately:
+Liquidity appears three times in this platform, deliberately, because
+"liquid" means different things at different stages:
 
-- as a FACTOR, where more liquidity earns a better score, and
-- as a GATE (here), where insufficient liquidity is disqualifying.
+- UNIVERSE filter — global turnover from the listings provider. Answers
+  "is this a real, liquid asset anywhere?"
+- FACTOR — venue history, scored. Answers "is this attractive?"
+- GATE (here) — venue history, hard constraint. Answers "can I get in
+  and out on the exchange I would actually trade on?"
 
-They answer different questions. The factor asks "is this attractive?";
-the gate asks "could I get in and out without moving the market against
-myself?" A setup that scores 95 on every factor is worthless if exiting
-it means being most of a day's volume.
+Keeping them separate matters. Venue volume is a small fraction of
+global volume, so a floor calibrated for global turnover would reject
+perfectly liquid majors — which is exactly the bug this module was
+fixed for. The floor here is a dead-listing check; genuine capacity
+control comes from the participation cap.
 """
 
 from __future__ import annotations

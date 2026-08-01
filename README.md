@@ -56,7 +56,8 @@ alpha_engine/
   scoring/       universe scan, composite ranking, BTC regime classifier
   signals/       regime-gated trade cards + paper-trading ledger
   risk/          position sizing, portfolio caps
-  notifications/ Telegram delivery (graceful when unconfigured)
+  notifications/ Telegram + email delivery (graceful when unconfigured)
+  reporting/     paper-ledger performance analytics (weekly buckets)
   dashboard/     self-contained HTML research report
   pipeline.py    the full automated cycle (alpha run-cycle)
   cli.py         command-line entry points
