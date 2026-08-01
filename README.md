@@ -17,7 +17,7 @@ research; decisions remain human.
 | 4 | Factor library (trend/momentum/volume/volatility/liquidity) | ✅ |
 | 5 | Scoring engine + BTC regime filter | ✅ |
 | 6 | Signals + risk + paper-trading ledger | ✅ |
-| 7 | Telegram alerts + scheduler + dashboard | next |
+| 7 | Full automation: Telegram alerts, cloud scheduler, HTML report | ✅ |
 
 ## Quick start
 
@@ -56,6 +56,9 @@ alpha_engine/
   scoring/       universe scan, composite ranking, BTC regime classifier
   signals/       regime-gated trade cards + paper-trading ledger
   risk/          position sizing, portfolio caps
+  notifications/ Telegram delivery (graceful when unconfigured)
+  dashboard/     self-contained HTML research report
+  pipeline.py    the full automated cycle (alpha run-cycle)
   cli.py         command-line entry points
 config/settings.yaml   ALL tunable parameters
 tests/                 pytest suite (no network required)

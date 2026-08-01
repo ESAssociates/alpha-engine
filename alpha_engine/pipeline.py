@@ -1,0 +1,97 @@
+"""The full automated research cycle.
+
+    ingest -> scan -> signals -> paper open -> paper update -> notify
+
+Each stage is optional-failure-isolated where sensible: a Telegram outage
+never loses research output (it's all in the database), and ingestion
+failures still allow scanning yesterday's data.
+"""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from alpha_engine.config import Parameters, get_parameters
+from alpha_engine.core.logging import get_logger
+from alpha_engine.market_data.ingestion import IngestionService
+from alpha_engine.notifications.telegram import (
+    TelegramNotifier,
+    format_cycle_summary,
+    format_signal,
+)
+from alpha_engine.scoring.engine import ScoringEngine
+from alpha_engine.signals.generator import SignalGenerator
+from alpha_engine.signals.paper import PaperTrader
+from alpha_engine.signals.schemas import TradeSignal
+
+log = get_logger(__name__)
+
+
+class CycleSummary(BaseModel):
+    """What one full cycle did."""
+
+    ingested: bool
+    regime: str
+    n_scored: int
+    n_signals: int
+    n_paper_opened: int
+    n_paper_closed: int
+    ledger: dict[str, float] = Field(default_factory=dict)
+    notified: bool = False
+
+
+class Pipeline:
+    """Chains all stages of the automated cycle."""
+
+    def __init__(
+        self,
+        ingestion: IngestionService | None = None,
+        notifier: TelegramNotifier | None = None,
+        params: Parameters | None = None,
+    ) -> None:
+        """Args:
+        ingestion: Optional; None skips the ingestion stage (offline runs).
+        notifier: Defaults to env-configured Telegram notifier.
+        params: Configuration root.
+        """
+        self._params = params or get_parameters()
+        self._ingestion = ingestion
+        self._notifier = notifier or TelegramNotifier()
+
+    def run(self, session: Session) -> CycleSummary:
+        """Execute one full cycle and return what happened."""
+        ingested = False
+        if self._ingestion is not None:
+            run = self._ingestion.run(session)
+            ingested = run.status == "success"
+
+        scan = ScoringEngine(self._params).scan(session)
+        signals: list[TradeSignal] = SignalGenerator(self._params).generate(session, scan)
+
+        trader = PaperTrader(self._params)
+        closed = trader.update(session)          # manage existing positions first
+        opened = trader.open_from_signals(session, signals)
+        ledger = trader.ledger_stats(session)
+
+        messages = [
+            format_cycle_summary(
+                scan.regime, len(scan.scores), len(signals),
+                len(opened), len(closed), ledger,
+            ),
+            *[format_signal(s) for s in signals],
+        ]
+        sent = self._notifier.send_many(messages)
+
+        summary = CycleSummary(
+            ingested=ingested,
+            regime=scan.regime.regime.value,
+            n_scored=len(scan.scores),
+            n_signals=len(signals),
+            n_paper_opened=len(opened),
+            n_paper_closed=len(closed),
+            ledger=ledger,
+            notified=sent > 0,
+        )
+        log.info("cycle done: %s", summary.model_dump())
+        return summary

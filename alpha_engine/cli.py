@@ -206,6 +206,50 @@ def cmd_paper_update() -> None:
         )
 
 
+@app.command("run-cycle")
+def cmd_run_cycle(
+    skip_ingest: bool = typer.Option(False, "--skip-ingest", help="Scan stored data only"),
+) -> None:
+    """Run the FULL automated cycle: ingest, scan, signals, paper, notify."""
+    from alpha_engine.pipeline import Pipeline
+
+    ingestion = None
+    if not skip_ingest:
+        from alpha_engine.market_data.ccxt_provider import CCXTProvider
+        from alpha_engine.market_data.coingecko_provider import CoinGeckoProvider
+        from alpha_engine.market_data.ingestion import IngestionService
+
+        ingestion = IngestionService(CCXTProvider(), CoinGeckoProvider())
+
+    init_db()
+    with get_session_factory()() as session:
+        summary = Pipeline(ingestion=ingestion).run(session)
+    typer.echo(
+        f"cycle: regime={summary.regime} scored={summary.n_scored} "
+        f"signals={summary.n_signals} opened={summary.n_paper_opened} "
+        f"closed={summary.n_paper_closed} notified={summary.notified}"
+    )
+
+
+@app.command("report")
+def cmd_report(
+    out: str = typer.Option("report.html", help="Output HTML file path"),
+    top: int = typer.Option(30, help="Scoreboard depth"),
+) -> None:
+    """Write the self-contained HTML research report."""
+    from pathlib import Path
+
+    from alpha_engine.dashboard.report import render_report
+    from alpha_engine.scoring.engine import ScoringEngine
+
+    init_db()
+    with get_session_factory()() as session:
+        scan = ScoringEngine().scan(session, persist=False)
+        html = render_report(session, scan, top=top)
+    Path(out).write_text(html, encoding="utf-8")
+    typer.echo(f"report written to {out}")
+
+
 @app.command("status")
 def cmd_status(limit: int = typer.Option(5, help="Number of runs to show")) -> None:
     """Show the most recent ingestion runs."""

@@ -43,7 +43,10 @@ Test it immediately: Actions → Scheduled scan → **Run workflow**.
    - `TELEGRAM_BOT_TOKEN` = the token
    - `TELEGRAM_CHAT_ID` = the chat id
 
-Each scan now pings you its status. Full signal alerts arrive in Phase 7.
+With secrets configured, every cycle sends the full output: regime, a
+summary line, and one complete trade card per qualified signal. The HTML
+research report is attached to every run under Actions → the run →
+Artifacts → `research-report`.
 
 ## 5. Exchange choice for cloud runs
 

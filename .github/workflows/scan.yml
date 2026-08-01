@@ -1,9 +1,9 @@
-# Scheduled market scan — the free "server".
+# Scheduled research cycle — the free "server".
 #
-# Every 4 hours GitHub runs ingestion on their machines. The SQLite database
-# persists between runs via the Actions cache, so each run is incremental.
-# When Phase 6/7 land, this same workflow will also run scoring + signals and
-# send full Telegram alerts; today it ingests data and pings run status.
+# Every 4 hours GitHub runs the FULL cycle on their machines:
+#   ingest -> scan -> signals -> paper trading -> Telegram alerts -> report
+# The SQLite database persists between runs via the Actions cache, so each
+# run is incremental. The HTML report is published as a run artifact.
 #
 # Setup (see docs/DEPLOYMENT_GITHUB.md):
 #   - Repo secrets (optional): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -46,13 +46,29 @@ jobs:
           key: market-db-${{ github.run_id }}
           restore-keys: market-db-
 
-      - name: Ingest
-        id: ingest
+      - name: Run full research cycle
+        id: cycle
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           mkdir -p data
           alpha init-db
-          alpha ingest | tee ingest.out
-          echo "summary=$(tail -1 ingest.out)" >> "$GITHUB_OUTPUT"
+          alpha run-cycle | tee cycle.out
+          echo "summary=$(tail -1 cycle.out)" >> "$GITHUB_OUTPUT"
+
+      - name: Generate HTML report
+        if: always()
+        run: alpha report --out report.html || echo "report skipped (no data yet)"
+
+      - name: Publish report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: research-report
+          path: report.html
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Save market database
         if: always()
@@ -61,18 +77,13 @@ jobs:
           path: data
           key: market-db-${{ github.run_id }}
 
-      - name: Telegram status ping
-        if: always()
+      - name: Failure ping
+        if: failure()
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
-            echo "Telegram secrets not configured; skipping ping."
-            exit 0
-          fi
-          STATUS="${{ job.status }}"
-          SUMMARY="${{ steps.ingest.outputs.summary }}"
+          if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then exit 0; fi
           curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
             -d chat_id="${CHAT_ID}" \
-            -d text="Alpha Engine scan: ${STATUS}. ${SUMMARY}" > /dev/null
+            -d text="Alpha Engine cycle FAILED — check GitHub Actions logs." > /dev/null
