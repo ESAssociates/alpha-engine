@@ -98,7 +98,8 @@ def test_clean_series_passes(params) -> None:
 def test_series_with_many_outliers_excluded(params) -> None:
     """LIT-style damage: repeated >100% single-bar moves."""
     df = clean_series()
-    closes = df["close"].to_numpy()
+    # copy=True: newer pandas returns a read-only view
+    closes = df["close"].to_numpy(copy=True)
     for i in (20, 40, 60, 80):       # 4 spikes > tolerance of 2
         closes[i] = closes[i - 1] * 4.0
     df["close"] = closes
@@ -110,7 +111,8 @@ def test_series_with_many_outliers_excluded(params) -> None:
 def test_isolated_outlier_tolerated(params) -> None:
     """One violent-but-real move must not disqualify an asset."""
     df = clean_series()
-    closes = df["close"].to_numpy()
+    # copy=True: newer pandas returns a read-only view
+    closes = df["close"].to_numpy(copy=True)
     closes[50] = closes[49] * 2.5
     df["close"] = closes
     ok, _ = check_integrity(df, GATE, params.data_quality)
@@ -120,7 +122,8 @@ def test_isolated_outlier_tolerated(params) -> None:
 def test_disabled_data_gate_passes_everything(params) -> None:
     off = GATE.model_copy(update={"enabled": False})
     df = clean_series()
-    closes = df["close"].to_numpy()
+    # copy=True: newer pandas returns a read-only view
+    closes = df["close"].to_numpy(copy=True)
     closes[10:20] = closes[9] * 10
     df["close"] = closes
     ok, _ = check_integrity(df, off, params.data_quality)
