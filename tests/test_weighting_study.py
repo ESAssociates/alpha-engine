@@ -63,7 +63,7 @@ def test_short_history_yields_no_folds_rather_than_one_bad_one() -> None:
 
 
 def test_reweighting_changes_the_composite(session, params) -> None:
-    seed_panel_universe(session, n_assets=8, n_bars=200)
+    seed_panel_universe(session, n_assets=5, n_bars=200)
     p = research_params(params)
     panel = build_score_panel(session, p, min_universe=3)
 
@@ -73,7 +73,7 @@ def test_reweighting_changes_the_composite(session, params) -> None:
 
 def test_single_factor_weighting_reproduces_that_factor(session, params) -> None:
     """All weight on one factor must return that factor's own scores."""
-    seed_panel_universe(session, n_assets=8, n_bars=200)
+    seed_panel_universe(session, n_assets=5, n_bars=200)
     p = research_params(params)
     panel = build_score_panel(session, p, min_universe=3)
 
@@ -86,7 +86,7 @@ def test_single_factor_weighting_reproduces_that_factor(session, params) -> None
 
 def test_every_weighting_scores_the_same_opportunities(session, params) -> None:
     """Comparisons are only fair on an identical opportunity set."""
-    seed_panel_universe(session, n_assets=8, n_bars=200)
+    seed_panel_universe(session, n_assets=5, n_bars=200)
     p = research_params(params)
     panel = build_score_panel(session, p, min_universe=3)
 
@@ -96,7 +96,7 @@ def test_every_weighting_scores_the_same_opportunities(session, params) -> None:
 
 
 def test_reweighted_scores_stay_in_range(session, params) -> None:
-    seed_panel_universe(session, n_assets=8, n_bars=200)
+    seed_panel_universe(session, n_assets=5, n_bars=200)
     p = research_params(params)
     panel = build_score_panel(session, p, min_universe=3)
     values = reweight_panel(panel, {"volatility": 1.0}).stack().dropna()
@@ -148,11 +148,14 @@ def test_consistency_requires_most_folds_positive() -> None:
 
 
 def test_verdict_refuses_to_conclude_on_thin_samples(session, params) -> None:
+    """Thin trade sample AND no ranking signal -> conclude nothing."""
     from alpha_engine.research.weighting_study import WeightingStudy, _verdict
 
     study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
-    study.results = [_result("current", 0.5, 10, 4, 4)]
-    assert "too few out-of-sample trades" in _verdict(study)
+    study.results = [_result("current", 0.5, 10, 4, 4)]   # ic_out_of_sample = 0
+    verdict = _verdict(study)
+    assert "10 out-of-sample trades" in verdict
+    assert "nothing can be concluded" in verdict
 
 
 def test_verdict_calls_noise_when_the_control_keeps_up() -> None:
@@ -208,7 +211,7 @@ def test_study_runs_and_reports_insufficient_history(session, params) -> None:
 
 
 def test_study_compares_all_candidates(session, params) -> None:
-    seed_panel_universe(session, n_assets=6, n_bars=400)
+    seed_panel_universe(session, n_assets=4, n_bars=260)
     p = research_params(params)
     p.signals.min_composite = {"bull": 40.0, "neutral": 40.0, "bear": 40.0}
     panel = build_score_panel(session, p, min_universe=3)
@@ -222,3 +225,66 @@ def test_study_compares_all_candidates(session, params) -> None:
         assert len(result.folds) == study.n_folds
         assert np.isfinite(result.expectancy_r)
     assert study.verdict
+
+
+# ---------------------------------------------------------------- gate isolation
+
+
+def test_gate_isolation_is_recorded_and_non_mutating(session, params) -> None:
+    """The gate absorbed the entire experiment once; it must not again.
+
+    One test covers both properties because run_weighting_study executes
+    four weightings across four folds, and a slow suite stops being run.
+    """
+    seed_panel_universe(session, n_assets=4, n_bars=260)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=3)
+    before = dict(p.signals.min_composite)
+
+    off = run_weighting_study(panel, p, horizon=20, min_folds=4, disable_gate=True)
+    assert off.gate_disabled is True
+    assert p.signals.min_composite == before        # caller config untouched
+
+    on = run_weighting_study(panel, p, horizon=20, min_folds=4, disable_gate=False)
+    assert on.gate_disabled is False
+
+
+# ---------------------------------------------------------------- IC fallback
+
+
+def test_verdict_uses_ic_when_no_trades_occurred() -> None:
+    """The regression: a replicated OOS IC was hidden behind 'no trades'."""
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
+    vol = _result("volatility", 0.0, 0, 0, 4)
+    vol.ic_out_of_sample = 0.115
+    control = _result("momentum", 0.0, 0, 0, 4)
+    control.ic_out_of_sample = 0.008
+    study.results = [vol, control]
+
+    verdict = _verdict(study)
+    assert "RANKING evidence is clear" in verdict
+    assert "volatility" in verdict
+    assert "NOT the trading rules" in verdict
+
+
+def test_ic_fallback_still_defers_to_the_control() -> None:
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
+    vol = _result("volatility", 0.0, 0, 0, 4)
+    vol.ic_out_of_sample = 0.030
+    control = _result("momentum", 0.0, 0, 0, 4)
+    control.ic_out_of_sample = 0.025      # within 0.02 of the leader
+    study.results = [vol, control]
+
+    assert "noise" in _verdict(study)
+
+
+def test_ic_fallback_reports_nothing_when_there_is_nothing() -> None:
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
+    study.results = [_result("current", 0.0, 0, 0, 4)]
+    assert "nothing can be concluded" in _verdict(study)

@@ -97,6 +97,7 @@ class WeightingStudy(BaseModel):
     test_bars: int
     horizon: int
     results: list[WeightingResult] = Field(default_factory=list)
+    gate_disabled: bool = False
     verdict: str = ""
 
 
@@ -192,12 +193,32 @@ def run_weighting_study(
     params: Parameters,
     horizon: int = 20,
     min_folds: int = 4,
+    disable_gate: bool = True,
 ) -> WeightingStudy:
-    """Compare weightings on out-of-sample folds only."""
+    """Compare weightings on out-of-sample folds only.
+
+    Args:
+        disable_gate: Run with the regime filter removed. Default True,
+            and the default matters: with the shipped gate active, the
+            2026-08-30 run produced ZERO trades in all four folds because
+            the out-of-sample period was predominantly bear. The gate
+            absorbed the entire experiment, leaving the weighting
+            question unanswerable. Holding the gate off isolates the
+            variable actually under test. The gate is evaluated
+            separately in :mod:`alpha_engine.research.gate_analysis`.
+    """
+    if disable_gate:
+        params = params.model_copy(deep=True)
+        permissive = min(params.signals.min_composite.values())
+        params.signals.min_composite = dict.fromkeys(
+            params.signals.min_composite, permissive
+        )
+
     dates = panel.composite.index
     train, test, windows = adaptive_windows(len(dates), min_folds=min_folds)
     study = WeightingStudy(
-        n_folds=len(windows), train_bars=train, test_bars=test, horizon=horizon
+        n_folds=len(windows), train_bars=train, test_bars=test,
+        horizon=horizon, gate_disabled=disable_gate,
     )
     if not windows:
         study.verdict = (
@@ -266,10 +287,10 @@ def _verdict(study: WeightingStudy) -> str:
 
     best = ranked[0]
     if best.n_trades < 30:
-        return (
-            f"too few out-of-sample trades ({best.n_trades}) to distinguish "
-            f"weightings; no change justified"
-        )
+        # No tradeable evidence — but the RANKING evidence is still valid
+        # and must not be discarded. Falling silent here once hid a
+        # replicated out-of-sample IC result behind "no trades".
+        return _ic_only_verdict(study, best.n_trades)
 
     # The control exists to expose noise. If a zero-IC factor keeps up
     # with the winner, the ranking is not measuring skill.
@@ -293,4 +314,39 @@ def _verdict(study: WeightingStudy) -> str:
         f"{best.n_trades} trades, positive in {best.folds_positive}/"
         f"{len(best.folds)} folds) — worth a further out-of-sample period "
         f"before changing production weights"
+    )
+
+
+def _ic_only_verdict(study: WeightingStudy, n_trades: int) -> str:
+    """Read the ranking evidence when the trade channel produced nothing.
+
+    Information coefficient measures whether the ordering predicts
+    forward returns. It requires no trades, no gate, and no execution
+    assumptions — so when trades are absent it is the only evidence
+    available, and ignoring it would waste a valid result.
+    """
+    by_ic = sorted(study.results, key=lambda r: r.ic_out_of_sample, reverse=True)
+    best = by_ic[0]
+    control = next((r for r in study.results if r.name == "momentum"), None)
+
+    if control is None or abs(best.ic_out_of_sample) < 0.01:
+        return (
+            f"only {n_trades} out-of-sample trades and no usable ranking "
+            f"signal; nothing can be concluded"
+        )
+
+    margin = best.ic_out_of_sample - control.ic_out_of_sample
+    if margin < 0.02:
+        return (
+            f"only {n_trades} out-of-sample trades, and the zero-signal control "
+            f"(IC {control.ic_out_of_sample:+.3f}) is within {margin:.3f} of the "
+            f"best weighting (IC {best.ic_out_of_sample:+.3f}) — ranking "
+            f"differences are noise"
+        )
+    return (
+        f"no tradeable sample ({n_trades} trades), but the RANKING evidence is "
+        f"clear: {best.name} scores IC {best.ic_out_of_sample:+.3f} out of sample "
+        f"against {control.ic_out_of_sample:+.3f} for the zero-signal control. "
+        f"That supports the ordering, NOT the trading rules — which remain "
+        f"untested because no trades occurred"
     )

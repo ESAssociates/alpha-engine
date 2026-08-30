@@ -334,6 +334,7 @@ def cmd_validate(
     from alpha_engine.research.panel import build_score_panel
     from alpha_engine.research.portfolio_backtest import run_composite_backtest
     from alpha_engine.research.regime_analysis import analyse
+    from alpha_engine.research.regime_candidates import evaluate_candidates
     from alpha_engine.research.validation import validate
     from alpha_engine.research.weighting_study import run_weighting_study
 
@@ -473,8 +474,24 @@ def cmd_validate(
                     f"exp {res.expectancy_r:+.2f}R  [{by_regime}]"
                 )
 
+        typer.echo(f"\n{'-' * 62}\nREGIME SIGNAL CANDIDATES")
+        typer.echo("Do the periods a signal calls BULL actually precede better returns?\n")
+        regimes = evaluate_candidates(panel, params.regime.symbol, diag.horizon)
+        typer.echo(
+            f"{'signal':<14} {'bull n':>7} {'bear n':>7} {'fwd bull':>10} "
+            f"{'fwd bear':>10} {'separation':>11}  verdict"
+        )
+        for c in sorted(regimes.candidates, key=lambda x: -x.separation):
+            typer.echo(
+                f"{c.name:<14} {c.n_bull:>7} {c.n_bear:>7} "
+                f"{c.mean_fwd_bull:>+10.2%} {c.mean_fwd_bear:>+10.2%} "
+                f"{c.separation:>+11.2%}  {c.verdict}"
+            )
+        typer.echo(f"\n  VERDICT: {regimes.verdict}")
+
         typer.echo(f"\n{'-' * 62}\nOUT-OF-SAMPLE WEIGHTING COMPARISON")
-        typer.echo("Fixed hypotheses, evaluated only on unseen folds.\n")
+        typer.echo("Fixed hypotheses, evaluated only on unseen folds.")
+        typer.echo("Regime gate DISABLED here so the weighting is the only variable.\n")
         study = run_weighting_study(panel, params, horizon=diag.horizon)
         if not study.n_folds:
             typer.echo(f"  {study.verdict}")
