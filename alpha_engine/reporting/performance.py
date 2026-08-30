@@ -59,6 +59,7 @@ class LedgerPerformance(BaseModel):
     generated_at: datetime
     n_open: int = 0
     n_pending: int = 0
+    n_non_events: int = 0
     n_closed: int = 0
     total_fees_usd: float = 0.0
     starting_capital: float = 0.0
@@ -134,11 +135,16 @@ def compute_performance(
     # entirely would lose them from the report.
     open_now = [t for t in all_trades if t.status == "open"]
     pending = [t for t in all_trades if t.status == "pending"]
+    # "expired" and "invalid" are administrative non-events. Counting them
+    # as trades would depress win rate and expectancy with noise that has
+    # nothing to do with the strategy's merit.
+    non_events = [t for t in all_trades if t.status in ("expired", "invalid")]
 
     perf = LedgerPerformance(
         generated_at=datetime.now(timezone.utc),
         n_open=len(open_now),
         n_pending=len(pending),
+        n_non_events=len(non_events),
         n_closed=len(closed),
         starting_capital=starting_capital,
         open_trades=[_row(t, symbols.get(t.asset_id, "?")) for t in open_now],

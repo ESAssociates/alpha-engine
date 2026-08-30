@@ -106,8 +106,12 @@ def test_geometry_preserved_relative_to_actual_fill(session, frictionless) -> No
 
 
 def test_no_bars_yet_means_no_fill(session, frictionless) -> None:
+    """A fresh signal with no bars yet stays pending (not expired)."""
     seed(session, "AAA")
-    frictionless.open_from_signals(session, [make_signal()])
+    fresh = make_signal().model_copy(
+        update={"created_at": datetime.now(timezone.utc)}
+    )
+    frictionless.open_from_signals(session, [fresh])
     frictionless.update(session)
     assert len(frictionless.pending_positions(session)) == 1
 
@@ -237,3 +241,62 @@ def test_ledger_stats(session, frictionless) -> None:
     assert stats["open"] == 0
     assert stats["win_rate"] == pytest.approx(0.5)
     assert stats["total_pnl_usd"] == pytest.approx(100.0)  # +200 and -100
+
+
+# ------------------------------------------------------------- expiry
+
+
+def test_pending_signal_expires_without_a_fill(session, params) -> None:
+    """H-5 regression: a stale pending trade must not block forever."""
+    from datetime import datetime as _dt
+
+    p = params.model_copy(deep=True)
+    p.risk.max_pending_hours = 1
+    trader = PaperTrader(p)
+    seed(session, "AAA")
+
+    sig = make_signal()
+    sig = sig.model_copy(update={"created_at": _dt.now(timezone.utc) - timedelta(days=5)})
+    trader.open_from_signals(session, [sig])
+    assert len(trader.pending_positions(session)) == 1
+
+    trader.update(session)          # no bars ever arrive
+    assert trader.pending_positions(session) == []
+    assert trader.live_positions(session) == []
+
+
+def test_expired_signal_unblocks_the_symbol(session, params) -> None:
+    from datetime import datetime as _dt
+
+    p = params.model_copy(deep=True)
+    p.risk.max_pending_hours = 1
+    trader = PaperTrader(p)
+    seed(session, "AAA")
+
+    old = make_signal().model_copy(
+        update={"created_at": _dt.now(timezone.utc) - timedelta(days=5)}
+    )
+    trader.open_from_signals(session, [old])
+    trader.update(session)
+    # The symbol is free again
+    assert trader.open_from_signals(session, [make_signal()])
+
+
+def test_expired_trades_excluded_from_ledger_stats(session, params) -> None:
+    """H-6 regression: non-events must not count as losing trades."""
+    from datetime import datetime as _dt
+
+    p = params.model_copy(deep=True)
+    p.risk.max_pending_hours = 1
+    trader = PaperTrader(p)
+    seed(session, "AAA")
+
+    old = make_signal().model_copy(
+        update={"created_at": _dt.now(timezone.utc) - timedelta(days=5)}
+    )
+    trader.open_from_signals(session, [old])
+    trader.update(session)
+
+    stats = trader.ledger_stats(session)
+    assert stats["closed"] == 0        # not counted as a trade
+    assert stats["win_rate"] == 0.0

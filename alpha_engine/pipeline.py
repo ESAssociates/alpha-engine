@@ -15,7 +15,10 @@ from sqlalchemy.orm import Session
 from alpha_engine.config import Parameters, get_parameters
 from alpha_engine.core.logging import get_logger
 from alpha_engine.market_data.ingestion import IngestionService
-from alpha_engine.notifications.policy import should_send_watchlist
+from alpha_engine.notifications.policy import (
+    record_watchlist_sent,
+    should_send_watchlist,
+)
 from alpha_engine.notifications.telegram import (
     TelegramNotifier,
     format_cycle_summary,
@@ -93,10 +96,10 @@ class Pipeline:
         messages.extend(format_position_event(t, session) for t in closed)
 
         # Watchlist repeats are not. Send on change, or once daily.
-        send_watch, why = should_send_watchlist(
-            session, [w.symbol for w in watchlist]
-        )
-        if watchlist and send_watch:
+        watch_symbols = [w.symbol for w in watchlist]
+        send_watch, why = should_send_watchlist(session, watch_symbols)
+        watch_included = bool(watchlist and send_watch)
+        if watch_included:
             log.info("watchlist notified: %s", why)
             messages.extend(format_signal(w) for w in watchlist)
         elif watchlist:
@@ -104,6 +107,13 @@ class Pipeline:
             messages[0] = summary + f"\nwatchlist unchanged ({len(watchlist)} names)"
 
         sent = self._notifier.send_many(messages)
+
+        # Record delivery state ONLY after the send succeeded. A failed
+        # send must leave the watchlist eligible to be sent again.
+        if watch_included and sent > 0:
+            record_watchlist_sent(session, watch_symbols)
+        elif watch_included:
+            log.warning("watchlist send failed; state not recorded, will retry")
 
         summary = CycleSummary(
             ingested=ingested,

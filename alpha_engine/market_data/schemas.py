@@ -41,7 +41,6 @@ class CoinListing(BaseModel):
     daily_volume_usd: float = Field(ge=0)
     is_stablecoin: bool = False
     is_wrapped: bool = False
-    listing_age_days: int | None = None  # None = unknown
 
 
 class IssueSeverity(str, Enum):

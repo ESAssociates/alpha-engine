@@ -68,15 +68,6 @@ def format_position_event(trade, session) -> str:
     )
 
 
-def format_watchlist_note(n: int, regime: str) -> str:
-    """Explains why watchlist entries exist, so they are never misread."""
-    return (
-        f"{n} watchlist candidate(s) — these passed every test EXCEPT the "
-        f"{regime.upper()} regime gate. They are not trades and are not "
-        f"being paper-traded; they are tracked so the buy list is ready if "
-        f"conditions change."
-    )
-
 
 def format_cycle_summary(
     regime: RegimeState,

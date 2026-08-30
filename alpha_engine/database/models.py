@@ -123,7 +123,9 @@ class PaperTrade(Base):
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), index=True)
     # pending -> awaiting the next bar's open (no fill yet)
     # open    -> filled and being managed
-    # closed  -> realized
+    # closed  -> realized; counts toward performance statistics
+    # expired -> never filled within max_pending_hours; excluded from stats
+    # invalid -> broken geometry at fill time; excluded from stats
     status: Mapped[str] = mapped_column(String(8), default="pending")
 
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

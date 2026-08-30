@@ -95,5 +95,4 @@ class CoinGeckoProvider(ListingsProvider):
             daily_volume_usd=float(raw.get("total_volume") or 0.0),
             is_stablecoin=symbol in _STABLE_HINTS,
             is_wrapped=symbol in _WRAPPED_KNOWN,
-            listing_age_days=None,  # requires per-coin endpoint; resolved lazily later
         )

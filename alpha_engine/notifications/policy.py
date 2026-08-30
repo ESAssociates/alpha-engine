@@ -57,6 +57,11 @@ def should_send_watchlist(
 ) -> tuple[bool, str]:
     """Decide whether watchlist cards are worth sending.
 
+    Pure decision — writes NOTHING. State is recorded separately by
+    :func:`record_watchlist_sent`, and only after delivery succeeds.
+    Committing before the send would mark an undelivered message as
+    delivered, silently suppressing it until the next calendar day.
+
     Returns:
         (send, reason) — reason explains the decision for the log.
     """
@@ -68,17 +73,20 @@ def should_send_watchlist(
     last_digest = _get(session, DIGEST_KEY)
 
     if previous != fingerprint:
-        _set(session, WATCHLIST_KEY, fingerprint)
-        _set(session, DIGEST_KEY, today)
-        session.commit()
         return True, "watchlist composition changed"
-
     if last_digest != today:
-        _set(session, DIGEST_KEY, today)
-        session.commit()
         return True, "daily digest"
-
     return False, "unchanged since last message today"
+
+
+def record_watchlist_sent(
+    session: Session, symbols: list[str], now: datetime | None = None
+) -> None:
+    """Persist delivery state. Call ONLY after a successful send."""
+    current = datetime.now(timezone.utc) if now is None else now
+    _set(session, WATCHLIST_KEY, watchlist_fingerprint(symbols))
+    _set(session, DIGEST_KEY, current.date().isoformat())
+    session.commit()
 
 
 def heartbeat_line(now: datetime | None = None) -> str:

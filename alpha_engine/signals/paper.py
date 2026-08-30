@@ -16,7 +16,7 @@ Fidelity rules — identical to the backtest engine, on purpose:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 from sqlalchemy import select
@@ -131,13 +131,30 @@ class PaperTrader:
         tf = timeframe or self._params.scoring.timeframe
         closed: list[PaperTrade] = []
 
+        now = datetime.now(timezone.utc)
+        max_pending = timedelta(hours=self._params.risk.max_pending_hours)
+
         for trade in self.pending_positions(session):
             asset = session.get(Asset, trade.asset_id)
             try:
                 df = load_bars(session, asset.symbol, tf)
             except ValueError:
+                df = None
+
+            if df is not None and self._try_fill(trade, df, asset.symbol):
                 continue
-            self._try_fill(trade, df, asset.symbol)
+
+            # Never filled and too old: expire rather than hold exposure
+            # hostage and block future signals on this symbol forever.
+            if now - _aware(trade.opened_at) > max_pending:
+                trade.status = "expired"
+                trade.closed_at = now
+                trade.exit_reason = "expired"
+                trade.pnl_usd = 0.0
+                log.info(
+                    "%s: pending signal expired after %dh without a fill",
+                    asset.symbol, self._params.risk.max_pending_hours,
+                )
 
         for trade in self.open_positions(session):
             asset = session.get(Asset, trade.asset_id)
@@ -169,7 +186,12 @@ class PaperTrader:
         risk_per_unit = trade.signal_price - trade.stop_price
         reward_per_unit = trade.target_price - trade.signal_price
         if risk_per_unit <= 0:
-            trade.status = "closed"
+            # Administrative rejection, not a trading outcome. Marked
+            # "invalid" (not "closed") so performance statistics exclude
+            # it — counting a non-event as a losing trade would depress
+            # win rate and expectancy with noise.
+            trade.status = "invalid"
+            trade.closed_at = datetime.now(timezone.utc)
             trade.exit_reason = "invalid"
             trade.pnl_usd = 0.0
             return False
@@ -248,6 +270,8 @@ class PaperTrader:
         rows = list(
             session.scalars(select(PaperTrade).where(PaperTrade.status == "closed"))
         )
+        # Only "closed" counts as a trading outcome; "expired" and
+        # "invalid" are administrative and excluded by that filter.
         stats: dict[str, float] = {
             "closed": float(len(rows)),
             "open": float(len(self.open_positions(session))),

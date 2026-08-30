@@ -254,6 +254,7 @@ class RiskParams(BaseModel):
     max_concurrent_positions: int = Field(ge=1)
     max_total_exposure_fraction: float = Field(gt=0, le=1.0)
     max_holding_bars: int = Field(ge=1)
+    max_pending_hours: int = Field(default=48, ge=1)
 
 
 class Parameters(BaseModel):

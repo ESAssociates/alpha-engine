@@ -18,7 +18,6 @@ def listing(**kw) -> CoinListing:
         "daily_volume_usd": 2e10,
         "is_stablecoin": False,
         "is_wrapped": False,
-        "listing_age_days": 5000,
     }
     base.update(kw)
     return CoinListing(**base)
@@ -48,13 +47,14 @@ def test_blacklist_excluded(params) -> None:
     assert filter_universe([listing(symbol="WBTC")], params.universe) == []
 
 
-def test_young_listing_excluded(params) -> None:
-    assert filter_universe([listing(listing_age_days=10)], params.universe) == []
+def test_listing_age_not_checked_here(params) -> None:
+    """Age is enforced at scoring time from stored bars, not here.
 
-
-def test_unknown_age_tolerated(params) -> None:
-    # Age unknown -> do not exclude (checked lazily later)
-    assert len(filter_universe([listing(listing_age_days=None)], params.universe)) == 1
+    The listings endpoint never returns listing age, so a filter at this
+    stage would silently pass everything — worse than no filter, because
+    it reads as a control that is not there.
+    """
+    assert len(filter_universe([listing()], params.universe)) == 1
 
 
 def test_rank_beyond_max_excluded(params) -> None:

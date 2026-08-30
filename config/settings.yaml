@@ -214,6 +214,10 @@ risk:
   max_total_exposure_fraction: 0.80
   # Force-close paper positions held longer than this many bars.
   max_holding_bars: 30
+  # A pending signal waits for the next bar to fill. If that bar never
+  # arrives — delisting, ingestion gap, exchange outage — the signal must
+  # expire rather than reserve exposure and block its symbol forever.
+  max_pending_hours: 48
 
 strategies:
   # Baseline reference strategy — exists to validate the engine and provide
