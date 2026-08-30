@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
+import numpy as np
 import pandas as pd
 
 from alpha_engine.backtesting.schemas import Signal, SignalAction
@@ -32,6 +33,19 @@ class Strategy(ABC):
         Returns:
             A Signal, or None to do nothing.
         """
+
+
+def is_usable_atr(value: float) -> bool:
+    """True when an ATR reading can safely size a stop.
+
+    ``not value or value <= 0`` is NOT sufficient: NaN is truthy and
+    ``nan <= 0`` is False, so a NaN ATR slips through both checks and
+    produces NaN stop and target prices. Those then fail schema
+    validation at the last moment — or worse, would size a position
+    against a meaningless number. Found by
+    ``test_study_compares_all_candidates``.
+    """
+    return bool(np.isfinite(value)) and value > 0
 
 
 def atr(history: pd.DataFrame, period: int) -> float:
@@ -88,7 +102,7 @@ class MovingAverageCrossStrategy(Strategy):
         if not in_position and crossed_up:
             price = float(close.iloc[-1])
             bar_atr = atr(history, self.atr_period)
-            if not bar_atr or bar_atr <= 0:
+            if not is_usable_atr(bar_atr):
                 return None
             stop = price - self.stop_mult * bar_atr
             if stop <= 0:

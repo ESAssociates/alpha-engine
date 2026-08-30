@@ -335,6 +335,7 @@ def cmd_validate(
     from alpha_engine.research.portfolio_backtest import run_composite_backtest
     from alpha_engine.research.regime_analysis import analyse
     from alpha_engine.research.validation import validate
+    from alpha_engine.research.weighting_study import run_weighting_study
 
     params = get_parameters()
     init_db()
@@ -471,6 +472,29 @@ def cmd_validate(
                     f"{line}  win {res.win_rate:>4.0%}  PF {pf:>5}  "
                     f"exp {res.expectancy_r:+.2f}R  [{by_regime}]"
                 )
+
+        typer.echo(f"\n{'-' * 62}\nOUT-OF-SAMPLE WEIGHTING COMPARISON")
+        typer.echo("Fixed hypotheses, evaluated only on unseen folds.\n")
+        study = run_weighting_study(panel, params, horizon=diag.horizon)
+        if not study.n_folds:
+            typer.echo(f"  {study.verdict}")
+        else:
+            typer.echo(
+                f"folds: {study.n_folds}  (train {study.train_bars} / "
+                f"test {study.test_bars} bars each)"
+            )
+            typer.echo(
+                f"\n{'weighting':<12} {'trades':>7} {'win':>6} {'exp R':>8} "
+                f"{'total R':>9} {'OOS IC':>8} {'+folds':>8}  what it is"
+            )
+            for r in sorted(study.results, key=lambda x: -x.expectancy_r):
+                typer.echo(
+                    f"{r.name:<12} {r.n_trades:>7} {r.win_rate:>5.0%} "
+                    f"{r.expectancy_r:>+8.2f} {r.total_r:>+9.1f} "
+                    f"{r.ic_out_of_sample:>+8.3f} "
+                    f"{r.folds_positive:>4}/{len(r.folds):<3}  {r.description}"
+                )
+            typer.echo(f"\n  VERDICT: {study.verdict}")
 
         typer.echo(f"\n{'=' * 62}")
         typer.echo("Read conservatively. Overlapping forward windows inflate")

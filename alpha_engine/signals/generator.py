@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from alpha_engine.backtesting.data import load_bars
-from alpha_engine.backtesting.strategy import atr
+from alpha_engine.backtesting.strategy import atr, is_usable_atr
 from alpha_engine.config import Parameters, get_parameters
 from alpha_engine.core.logging import get_logger
 from alpha_engine.risk.liquidity_gate import check_capacity
@@ -112,7 +112,7 @@ class SignalGenerator:
             df = load_bars(session, score.symbol, scan.timeframe)
             entry = float(df["close"].iloc[-1])
             bar_atr = atr(df, sig.atr_period)
-            if not bar_atr or bar_atr <= 0:
+            if not is_usable_atr(bar_atr):
                 log.debug("%s: no valid ATR, skipped", score.symbol)
                 continue
 

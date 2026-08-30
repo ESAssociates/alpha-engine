@@ -23,7 +23,7 @@ from __future__ import annotations
 import pandas as pd
 
 from alpha_engine.backtesting.schemas import Signal, SignalAction
-from alpha_engine.backtesting.strategy import Strategy, atr
+from alpha_engine.backtesting.strategy import Strategy, atr, is_usable_atr
 from alpha_engine.config.settings import SignalParams
 
 
@@ -69,7 +69,7 @@ class CompositeScoreStrategy(Strategy):
 
         price = float(history["close"].iloc[-1])
         bar_atr = atr(history, self._p.atr_period)
-        if not bar_atr or bar_atr <= 0:
+        if not is_usable_atr(bar_atr):
             return None
         stop = price - self._p.stop_atr_mult * bar_atr
         if stop <= 0:
