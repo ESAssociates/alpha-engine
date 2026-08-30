@@ -312,6 +312,102 @@ def cmd_performance() -> None:
         )
 
 
+@app.command("validate")
+def cmd_validate(
+    horizons: str = typer.Option("5,20,60", help="Forward-return horizons, in bars"),
+    walk_forward: bool = typer.Option(
+        True, "--walk-forward/--no-walk-forward",
+        help="Also simulate trades out-of-sample fold by fold",
+    ),
+) -> None:
+    """Test whether the composite score actually predicts returns.
+
+    This is the question the platform exists to answer. It ignores no
+    costs and hides no folds: the information coefficient measures raw
+    predictive content, the bucket ladder shows whether the ranking is
+    monotone, and the walk-forward simulation applies the live entry
+    rules with fees and slippage on data the model never saw.
+    """
+    from alpha_engine.backtesting.walkforward import walkforward_windows
+    from alpha_engine.config import get_parameters
+    from alpha_engine.research.panel import build_score_panel
+    from alpha_engine.research.portfolio_backtest import run_composite_backtest
+    from alpha_engine.research.validation import validate
+
+    params = get_parameters()
+    init_db()
+    with get_session_factory()() as session:
+        typer.echo("Building point-in-time score panel (this takes a minute)...")
+        panel = build_score_panel(session, params)
+        horizon_list = tuple(int(h) for h in horizons.split(","))
+        report = validate(panel, horizons=horizon_list, timeframe=params.scoring.timeframe)
+
+        typer.echo(f"\n{'=' * 62}")
+        typer.echo("COMPOSITE MODEL VALIDATION")
+        typer.echo("=" * 62)
+        typer.echo(f"period      {report.start} -> {report.end}")
+        typer.echo(f"dates       {report.n_dates} scored")
+        typer.echo(f"assets      {report.n_assets} (median breadth {report.median_breadth:.0f})")
+        typer.echo(f"regimes     {report.regime_distribution}")
+
+        typer.echo(f"\n{'-' * 62}\nINFORMATION COEFFICIENT (score vs forward return)")
+        typer.echo(f"{'horizon':>8} {'dates':>7} {'mean IC':>9} {'t-stat':>8} "
+                   f"{'hit rate':>9}  verdict")
+        for r in report.ic:
+            typer.echo(
+                f"{r.horizon:>8} {r.n_dates:>7} {r.mean_ic:>9.4f} {r.t_stat:>8.2f} "
+                f"{r.hit_rate:>8.0%}  {r.verdict}"
+            )
+
+        typer.echo(f"\n{'-' * 62}\nBUCKET LADDER (mean forward return by score quintile)")
+        for b in report.buckets:
+            ladder = "  ".join(
+                f"{k} {v:+.2%}" for k, v in b.mean_forward_return.items()
+            )
+            flag = "monotone" if b.monotone else "NOT monotone"
+            typer.echo(f"h={b.horizon:<3} {ladder}   [{flag}, "
+                       f"top-bottom {b.top_minus_bottom:+.2%}]")
+
+        typer.echo(f"\n{'-' * 62}\nPER-FACTOR IC (which factors carry the signal)")
+        for name, ic in sorted(report.factor_ic.items(), key=lambda kv: -abs(kv[1])):
+            typer.echo(f"  {name:<12} {ic:+.4f}")
+
+        typer.echo(f"\n{'-' * 62}\nFACTOR CORRELATION (are they independent?)")
+        names = list(report.factor_correlation)
+        typer.echo("             " + "".join(f"{n[:6]:>8}" for n in names))
+        for a in names:
+            row = "".join(f"{report.factor_correlation[a][b]:>8.2f}" for b in names)
+            typer.echo(f"  {a:<11}{row}")
+        worst = max(
+            ((a, b, report.factor_correlation[a][b])
+             for a in names for b in names if a < b),
+            key=lambda x: abs(x[2]), default=None,
+        )
+        if worst:
+            typer.echo(f"  highest pair: {worst[0]} / {worst[1]} = {worst[2]:.2f}")
+
+        if walk_forward:
+            typer.echo(f"\n{'-' * 62}\nWALK-FORWARD TRADE SIMULATION (out-of-sample)")
+            windows = walkforward_windows(len(panel.composite), params.walkforward)
+            if not windows:
+                typer.echo("  not enough history for a single fold")
+            for i, w in enumerate(windows, 1):
+                test_start = panel.composite.index[w.train_end]
+                test_end = panel.composite.index[w.test_end - 1]
+                res = run_composite_backtest(panel, params, test_start, test_end)
+                pf = "inf" if res.profit_factor == float("inf") else f"{res.profit_factor:.2f}"
+                typer.echo(
+                    f"  fold {i}: {test_start.date()!s} -> {test_end.date()!s}  "
+                    f"trades {res.n_trades:>3}  win {res.win_rate:>4.0%}  "
+                    f"PF {pf:>5}  exp {res.expectancy_r:+.2f}R"
+                )
+
+        typer.echo(f"\n{'=' * 62}")
+        typer.echo("Read conservatively. Overlapping forward windows inflate")
+        typer.echo("t-statistics, and survivorship is reduced but not removed.")
+        typer.echo("A single flattering number is not evidence of an edge.")
+
+
 @app.command("status")
 def cmd_status(limit: int = typer.Option(5, help="Number of runs to show")) -> None:
     """Show the most recent ingestion runs."""
