@@ -77,6 +77,7 @@ def format_cycle_summary(
     n_closed: int,
     ledger: dict[str, float],
     n_watchlist: int = 0,
+    skips: list[tuple[str, str]] | None = None,
 ) -> str:
     """Header message summarizing one full cycle."""
     watch = f" | watchlist: {n_watchlist}" if n_watchlist else ""
@@ -106,6 +107,14 @@ def format_cycle_summary(
             f"\nwarning: {ledger['zero_cost_trades']:.0f} closed trade(s) carry "
             f"no costs — recorded before the fee fix, so shown GROSS"
         )
+    # A qualified signal that was declined is not a failure, but silence
+    # about it looks like one.
+    skip_txt = ""
+    if skips:
+        detail = "; ".join(f"{sym} ({why})" for sym, why in skips[:3])
+        more = f" +{len(skips) - 3} more" if len(skips) > 3 else ""
+        skip_txt = f"\nnot opened: {detail}{more}"
+
     return "\n".join(
         [
             "Alpha Engine cycle complete",
@@ -117,7 +126,7 @@ def format_cycle_summary(
             f"{closed:.0f} closed, "
             f"win rate {ledger.get('win_rate', 0):.0%}, "
             f"realized ${realized:,.2f} "
-            f"(after ${fees:,.2f} costs){caveat}{mark_txt}{stale}",
+            f"(after ${fees:,.2f} costs){caveat}{mark_txt}{stale}{skip_txt}",
         ]
     )
 

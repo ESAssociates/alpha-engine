@@ -38,6 +38,8 @@ class PaperTrader:
 
     def __init__(self, params: Parameters | None = None) -> None:
         self._params = params or get_parameters()
+        #: (symbol, reason) for signals the last call declined to open.
+        self.last_skips: list[tuple[str, str]] = []
         costs = self._params.backtest
         self._fee = costs.fee_bps_per_side / 10_000.0
         self._slip = costs.slippage_bps / 10_000.0
@@ -75,6 +77,10 @@ class PaperTrader:
         """
         risk = self._params.risk
         opened: list[PaperTrade] = []
+        # Why each qualified signal was NOT taken. "signals: 1 | paper
+        # opened: 0" reads like a defect when it is a risk control doing
+        # its job, so the reason is captured rather than only logged.
+        self.last_skips: list[tuple[str, str]] = []
         current = self.live_positions(session)
         live_symbols = {session.get(Asset, t.asset_id).symbol for t in current}
         exposure = sum(t.size_usd for t in current)
@@ -87,12 +93,14 @@ class PaperTrader:
                 continue
             if signal.symbol in live_symbols:
                 log.info("%s: position already live, signal skipped", signal.symbol)
+                self.last_skips.append((signal.symbol, "already live"))
                 continue
             allowed, reason = portfolio_capacity(
                 len(current) + len(opened), exposure, risk.paper_capital_usd, risk
             )
             if not allowed:
                 log.info("%s: %s — signal skipped", signal.symbol, reason)
+                self.last_skips.append((signal.symbol, reason))
                 continue
 
             asset = session.scalar(select(Asset).where(Asset.symbol == signal.symbol))
@@ -105,6 +113,7 @@ class PaperTrader:
             )
             if not diversifying:
                 log.info("%s: %s — signal skipped", signal.symbol, why)
+                self.last_skips.append((signal.symbol, why))
                 continue
             if why:
                 log.info("%s: %s", signal.symbol, why)

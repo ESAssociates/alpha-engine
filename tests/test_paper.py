@@ -455,3 +455,93 @@ def test_cycle_message_omits_marks_when_nothing_is_priced() -> None:
     )
     assert "unrealized" not in msg
     assert "not yet meaningful" not in msg
+
+
+# ---------------------------------------------------------------- declined signals
+
+
+def test_capacity_block_is_recorded_not_just_logged(session, params) -> None:
+    """"signals: 1 | paper opened: 0" must be explainable from the message.
+
+    A full book declining a signal is a risk control working. Reporting
+    only the counts makes correct behaviour look like a defect.
+    """
+    params.risk.max_concurrent_positions = 1
+    trader = PaperTrader(params)
+    for sym in ("AAA", "BBB"):
+        asset = upsert_asset(session, symbol=sym, name=sym)
+        upsert_bars(session, asset.id, params.scoring.timeframe, [
+            Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+                   low=99.0, close=100.0, volume=1e6)
+            for i in range(4)
+        ])
+    session.commit()
+
+    trader.open_from_signals(session, [make_signal("AAA"), make_signal("BBB")])
+    assert len(trader.last_skips) == 1
+    symbol, reason = trader.last_skips[0]
+    assert symbol == "BBB"
+    assert "max concurrent positions" in reason
+
+
+def test_duplicate_signal_records_its_reason(session, params) -> None:
+    trader = PaperTrader(params)
+    asset = upsert_asset(session, symbol="AAA", name="AAA")
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+               low=99.0, close=100.0, volume=1e6)
+        for i in range(4)
+    ])
+    session.commit()
+
+    trader.open_from_signals(session, [make_signal("AAA")])
+    trader.open_from_signals(session, [make_signal("AAA")])
+    assert trader.last_skips == [("AAA", "already live")]
+
+
+def test_skips_reset_between_cycles(session, params) -> None:
+    """Stale reasons must not accumulate into next cycle's message."""
+    params.risk.max_concurrent_positions = 0
+    trader = PaperTrader(params)
+    asset = upsert_asset(session, symbol="AAA", name="AAA")
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0, open=100.0, high=101.0, low=99.0, close=100.0, volume=1e6)
+    ])
+    session.commit()
+
+    trader.open_from_signals(session, [make_signal("AAA")])
+    assert len(trader.last_skips) == 1
+    trader.open_from_signals(session, [])
+    assert trader.last_skips == []
+
+
+def test_message_explains_a_declined_signal() -> None:
+    from alpha_engine.notifications.telegram import format_cycle_summary
+    from alpha_engine.scoring.schemas import Regime, RegimeState
+
+    msg = format_cycle_summary(
+        regime=RegimeState(regime=Regime.NEUTRAL, close=100.0, sma_fast=99.0,
+                           sma_slow=98.0, as_of=T0),
+        n_scored=101, n_signals=1, n_opened=0, n_closed=0,
+        ledger={"open": 4.0, "pending": 1.0, "closed": 3.0, "win_rate": 1.0,
+                "total_pnl_usd": 594.89, "total_fees_usd": 0.0,
+                "unrealized_pnl_usd": 167.45, "marked_positions": 4.0},
+        n_watchlist=0,
+        skips=[("HYPE", "max concurrent positions (5) reached")],
+    )
+    assert "not opened: HYPE (max concurrent positions (5) reached)" in msg
+
+
+def test_message_truncates_a_long_skip_list() -> None:
+    from alpha_engine.notifications.telegram import format_cycle_summary
+    from alpha_engine.scoring.schemas import Regime, RegimeState
+
+    msg = format_cycle_summary(
+        regime=RegimeState(regime=Regime.BULL, close=100.0, sma_fast=99.0,
+                           sma_slow=98.0, as_of=T0),
+        n_scored=10, n_signals=5, n_opened=0, n_closed=0,
+        ledger={"open": 0.0, "closed": 0.0, "win_rate": 0.0,
+                "total_pnl_usd": 0.0, "total_fees_usd": 0.0},
+        skips=[(f"S{i}", "full") for i in range(5)],
+    )
+    assert "+2 more" in msg

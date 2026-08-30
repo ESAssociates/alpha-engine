@@ -88,6 +88,7 @@ class Pipeline:
         summary = format_cycle_summary(
             scan.regime, len(scan.scores), len(signals),
             len(opened), len(closed), ledger, len(watchlist),
+            skips=trader.last_skips,
         )
         messages = [summary]
 
