@@ -40,6 +40,86 @@ comfortable:**
 
 ---
 
+## Empirical verdict — 2026-08-30
+
+`alpha validate` was run against 749 dates × 144 assets of real ingested
+history (2024-08-11 → 2026-08-29, median universe breadth 94). The results
+are recorded here because they are the first real evidence the platform has
+produced about itself.
+
+### The headline numbers
+
+| Horizon | Dates | Mean IC | t-stat | Verdict |
+|---------|-------|---------|--------|---------|
+| 5 bars | 535 | 0.0115 | 1.44 | no detectable signal |
+| 20 bars | 520 | 0.0182 | 2.89 | weak positive |
+| 60 bars | 480 | 0.0310 | 5.24 | weak positive |
+
+### Why the headline is not the finding
+
+**The bucket ladder is not monotone at any horizon.** At h=20 the top
+quintile *underperforms* the bottom (−0.20%). At h=60 the fourth bucket beats
+the fifth. A model that genuinely ranked assets by expected return would
+produce an ordered ladder. This one does not, which means the positive IC is
+not coming from a usable ordering.
+
+**Four of five factors contribute nothing.**
+
+| Factor | IC | Weight | Contribution |
+|--------|-----|--------|--------------|
+| volatility | **+0.110** | 0.15 | carries the entire signal |
+| volume | −0.018 | 0.15 | negative |
+| liquidity | −0.017 | 0.20 | negative |
+| trend | −0.001 | 0.25 | nothing |
+| momentum | −0.000 | 0.25 | nothing |
+
+Trend and momentum have literally zero predictive content over this period
+and carry **half the composite weight**. Finding H-1 (weights are unvalidated
+priors) is confirmed with evidence: the weighting is demonstrably misallocated.
+
+**C-2 confirmed on real data.** Trend/momentum correlation: **0.73**.
+
+**Zero out-of-sample trades.** The single walk-forward fold
+(2025-12-24 → 2026-04-27) produced no entries — the bear gate blocked
+everything. The entry rules remain entirely untested out-of-sample.
+
+### The interpretation that matters
+
+The sample is a predominantly falling market: 291 bear days against 181 bull,
+and **every** 60-day return quintile is negative (−3.74% to −0.53%). In a
+falling market, low-volatility assets outperform mechanically because they
+decline less.
+
+So volatility's +0.110 IC is very likely **short beta wearing the costume of
+alpha** — a directional bet on the market, not a cross-sectional edge. It
+would reverse when the market turns. This also explains the PAXG (tokenized
+gold) result: gold ranked first because gold is calm, in a period when calm
+won.
+
+**The obvious response — reweight toward volatility — is precisely the wrong
+move.** It would fit the model to the market regime of 2024–26.
+
+`alpha validate` now includes a regime-conditional section that tests this
+directly. Two diagnostics, catching different things:
+
+- **Regime split** — the decisive test. Market exposure is *multiplicative*
+  (`return = beta x market`), so a low-volatility factor wins in bear and
+  loses in bull. The sign flip is the fingerprint.
+- **Demeaned IC** — removes *additive* common shocks only. It provably
+  **cannot** remove multiplicative beta, since `(beta_i − beta_mean) x market`
+  preserves the cross-sectional ordering. This limitation is documented in
+  code and pinned by `test_demeaning_cannot_remove_multiplicative_beta`, so
+  the diagnostic is never over-trusted.
+
+### Standing conclusion
+
+**The composite as specified has no demonstrated edge, and no capital should
+follow it.** The paper ledger should continue running — it costs nothing and
+accumulates the live record — but the model requires rebuilding on evidence,
+not reweighting.
+
+---
+
 ## Executive summary (revised)
 
 The platform was **well-engineered infrastructure wrapped around an

@@ -332,6 +332,7 @@ def cmd_validate(
     from alpha_engine.config import get_parameters
     from alpha_engine.research.panel import build_score_panel
     from alpha_engine.research.portfolio_backtest import run_composite_backtest
+    from alpha_engine.research.regime_analysis import analyse
     from alpha_engine.research.validation import validate
 
     params = get_parameters()
@@ -386,20 +387,66 @@ def cmd_validate(
         if worst:
             typer.echo(f"  highest pair: {worst[0]} / {worst[1]} = {worst[2]:.2f}")
 
+        typer.echo(f"\n{'-' * 62}\nREGIME-CONDITIONAL DIAGNOSIS")
+        typer.echo("Does a factor survive once the market move is removed?\n")
+        diag = analyse(panel, horizon=horizon_list[len(horizon_list) // 2])
+        typer.echo(
+            f"mean forward return by regime (h={diag.horizon}): "
+            + "  ".join(
+                f"{k} {v:+.2%}" for k, v in diag.mean_forward_return_by_regime.items()
+            )
+        )
+        typer.echo(
+            f"\n{'factor':<12} {'IC':>8} {'bull':>8} {'neutral':>8} {'bear':>8} "
+            f"{'demeaned':>9}  diagnosis"
+        )
+        for verdict in [diag.composite, *diag.factors]:
+            r = verdict.ic_by_regime
+            cells = " ".join(
+                (f"{r[k]:>8.3f}" if k in r else f"{'-':>8}")
+                for k in ("bull", "neutral", "bear")
+            )
+            typer.echo(
+                f"{verdict.factor:<12} {verdict.ic_overall:>8.3f} {cells} "
+                f"{verdict.ic_market_neutral:>9.3f}  {verdict.diagnosis}"
+            )
+
         if walk_forward:
             typer.echo(f"\n{'-' * 62}\nWALK-FORWARD TRADE SIMULATION (out-of-sample)")
-            windows = walkforward_windows(len(panel.composite), params.walkforward)
+            wf = params.walkforward
+            n_dates = len(panel.composite)
+            windows = walkforward_windows(n_dates, wf)
             if not windows:
-                typer.echo("  not enough history for a single fold")
+                typer.echo(
+                    f"  no folds: {n_dates} dates < {wf.train_bars + wf.test_bars} "
+                    f"required (train {wf.train_bars} + test {wf.test_bars})"
+                )
             for i, w in enumerate(windows, 1):
                 test_start = panel.composite.index[w.train_end]
                 test_end = panel.composite.index[w.test_end - 1]
                 res = run_composite_backtest(panel, params, test_start, test_end)
                 pf = "inf" if res.profit_factor == float("inf") else f"{res.profit_factor:.2f}"
-                typer.echo(
+                line = (
                     f"  fold {i}: {test_start.date()!s} -> {test_end.date()!s}  "
-                    f"trades {res.n_trades:>3}  win {res.win_rate:>4.0%}  "
-                    f"PF {pf:>5}  exp {res.expectancy_r:+.2f}R"
+                    f"trades {res.n_trades:>3}"
+                )
+                if res.n_trades == 0:
+                    # An empty fold is a finding, not a blank. Report which
+                    # regimes ruled the window so the reason is visible.
+                    mix = ", ".join(
+                        f"{k} {v}"
+                        for k, v in panel.regime.loc[test_start:test_end]
+                        .value_counts().items()
+                    )
+                    typer.echo(f"{line}   (no entries — regimes: {mix})")
+                    continue
+                by_regime = ", ".join(
+                    f"{k} {v['n_trades']:.0f}@{v['mean_r']:+.2f}R"
+                    for k, v in res.by_regime.items()
+                )
+                typer.echo(
+                    f"{line}  win {res.win_rate:>4.0%}  PF {pf:>5}  "
+                    f"exp {res.expectancy_r:+.2f}R  [{by_regime}]"
                 )
 
         typer.echo(f"\n{'=' * 62}")
