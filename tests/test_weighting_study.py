@@ -158,43 +158,6 @@ def test_verdict_refuses_to_conclude_on_thin_samples(session, params) -> None:
     assert "nothing can be concluded" in verdict
 
 
-def test_verdict_calls_noise_when_the_control_keeps_up() -> None:
-    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
-
-    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
-    study.results = [
-        _result("volatility", 0.20, 100, 4, 4),
-        _result("momentum", 0.18, 100, 3, 4),     # control nearly matches
-    ]
-    verdict = _verdict(study)
-    assert "noise" in verdict
-    assert "no reweighting is justified" in verdict
-
-
-def test_verdict_flags_inconsistency_even_when_leading() -> None:
-    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
-
-    study = WeightingStudy(n_folds=5, train_bars=100, test_bars=40, horizon=20)
-    study.results = [
-        _result("volatility", 0.40, 100, 1, 5),   # one lucky fold
-        _result("momentum", 0.05, 100, 2, 5),
-    ]
-    assert "not consistent enough to act on" in _verdict(study)
-
-
-def test_verdict_still_demands_more_evidence_when_a_winner_emerges() -> None:
-    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
-
-    study = WeightingStudy(n_folds=5, train_bars=100, test_bars=40, horizon=20)
-    study.results = [
-        _result("volatility", 0.40, 120, 4, 5),
-        _result("momentum", 0.02, 120, 2, 5),
-    ]
-    verdict = _verdict(study)
-    assert "leads out of sample" in verdict
-    assert "before changing production weights" in verdict
-
-
 # ---------------------------------------------------------------- end to end
 
 
@@ -216,7 +179,8 @@ def test_study_compares_all_candidates(session, params) -> None:
     p.signals.min_composite = {"bull": 40.0, "neutral": 40.0, "bear": 40.0}
     panel = build_score_panel(session, p, min_universe=3)
 
-    study = run_weighting_study(panel, p, horizon=20, min_folds=4, n_random_controls=0)
+    study = run_weighting_study(panel, p, horizon=20, min_folds=4, n_random_controls=0,
+                               n_persistent_controls=0, stale_lag_bars=0)
     assert study.n_folds >= 4
     assert {r.name for r in study.results} == {
         "current", "volatility", "equal", "momentum"
@@ -356,79 +320,220 @@ def test_random_arms_are_included_in_the_study(session, params) -> None:
     assert {"random_1", "random_2"} <= names
 
 
-def test_verdict_reports_when_random_matches_the_model() -> None:
-    """The finding that would matter most: selection adds nothing."""
+
+# ------------------------------------------------- turnover-matched controls
+
+
+def test_matched_control_has_comparable_persistence(session, params) -> None:
+    """The whole point: the surrogate must churn like the real thing.
+
+    The first random control opened ~5x the trades of the real arms
+    because it re-drew every bar. Matching lag-1 autocorrelation is what
+    makes the expectancy comparison legitimate.
+    """
+    from alpha_engine.research.weighting_study import (
+        mean_autocorrelation,
+        persistent_random_panel,
+        random_score_panel,
+    )
+
+    seed_panel_universe(session, n_assets=8, n_bars=300)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=4)
+
+    real = mean_autocorrelation(panel.composite)
+    matched = mean_autocorrelation(persistent_random_panel(panel, seed=1))
+    churny = mean_autocorrelation(random_score_panel(panel, seed=1))
+
+    assert abs(matched - real) < 0.20, (matched, real)
+    assert churny < matched          # the unmatched control is far less sticky
+
+
+def test_matched_control_carries_no_information(session, params) -> None:
+    from alpha_engine.research.validation import (
+        forward_returns,
+        information_coefficient,
+    )
+    from alpha_engine.research.weighting_study import persistent_random_panel
+
+    seed_panel_universe(session, n_assets=12, n_bars=300)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=5)
+
+    ic = information_coefficient(
+        persistent_random_panel(panel, seed=7), forward_returns(panel.close, 20)
+    )
+    assert abs(ic.mean()) < 0.1
+
+
+def test_matched_control_respects_the_opportunity_set(session, params) -> None:
+    from alpha_engine.research.weighting_study import persistent_random_panel
+
+    seed_panel_universe(session, n_assets=6, n_bars=250)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=3)
+
+    surrogate = persistent_random_panel(panel, seed=3)
+    assert surrogate.notna().equals(panel.composite.notna())
+    values = surrogate.stack().dropna()
+    assert values.min() >= 0.0 and values.max() <= 100.0
+
+
+def test_stale_control_uses_only_past_scores(session, params) -> None:
+    """A forward shift would leak the future and flatter the control."""
+    from alpha_engine.research.weighting_study import stale_score_panel
+
+    seed_panel_universe(session, n_assets=5, n_bars=250)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=3)
+
+    stale = stale_score_panel(panel, lag_bars=10)
+    col = panel.composite.columns[0]
+    for t in range(50, 60):
+        if pd.notna(stale[col].iloc[t]):
+            assert stale[col].iloc[t] == panel.composite[col].iloc[t - 10]
+
+
+def test_stale_control_rejects_a_zero_lag(session, params) -> None:
+    from alpha_engine.research.weighting_study import stale_score_panel
+
+    seed_panel_universe(session, n_assets=4, n_bars=200)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=3)
+    with pytest.raises(ValueError, match="zero shift is the live model"):
+        stale_score_panel(panel, lag_bars=0)
+
+
+def test_all_control_arms_appear_in_the_study(session, params) -> None:
+    seed_panel_universe(session, n_assets=4, n_bars=260)
+    p = research_params(params)
+    p.signals.min_composite = {"bull": 40.0, "neutral": 40.0, "bear": 40.0}
+    panel = build_score_panel(session, p, min_universe=3)
+
+    study = run_weighting_study(
+        panel, p, horizon=20, min_folds=4,
+        n_random_controls=1, n_persistent_controls=1, stale_lag_bars=30,
+    )
+    names = {r.name for r in study.results}
+    assert {"random_1", "persist_random_1", "stale_30"} <= names
+    assert all(r.autocorrelation != 0.0 for r in study.results if r.n_trades)
+
+
+def test_controls_are_never_treated_as_shippable() -> None:
+    from alpha_engine.research.weighting_study import is_control
+
+    assert is_control("random_1")
+    assert is_control("persist_random_2")
+    assert is_control("stale_60")
+    assert not is_control("current")
+    assert not is_control("momentum")
+
+
+# ------------------------------------------------- the three verdict questions
+
+
+def test_verdict_reports_when_selection_adds_nothing() -> None:
+    """The result that would matter most, stated without hedging."""
     from alpha_engine.research.weighting_study import WeightingStudy, _verdict
 
     study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
     study.results = [
-        _result("current", 0.15, 200, 3, 4),
-        _result("random_1", 0.16, 200, 3, 4),
-        _result("random_2", 0.14, 200, 2, 4),
+        _result("current", 0.12, 200, 3, 4),
+        _result("persist_random_1", 0.15, 210, 3, 4),
     ]
     verdict = _verdict(study)
-    assert "RANDOM SELECTION MATCHES THE MODEL" in verdict
+    assert "SELECTION ADDS NOTHING" in verdict
     assert "trade structure" in verdict
 
 
-def test_verdict_flags_a_narrow_margin_over_random() -> None:
+def test_verdict_credits_selection_over_a_matched_control() -> None:
     from alpha_engine.research.weighting_study import WeightingStudy, _verdict
 
     study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
     study.results = [
-        _result("current", 0.18, 200, 3, 4),
-        _result("random_1", 0.16, 200, 3, 4),
-        _result("random_2", 0.15, 200, 3, 4),
+        _result("current", 0.18, 210, 3, 4),
+        _result("momentum", 0.17, 238, 4, 4),
+        _result("persist_random_1", 0.02, 220, 2, 4),
     ]
-    assert "selection adds nothing measurable" in _verdict(study)
+    verdict = _verdict(study)
+    assert "beats a turnover-matched coin flip" in verdict
+    assert "WEIGHTING does not matter" in verdict
 
 
-def test_verdict_credits_a_clear_win_over_random() -> None:
+def test_verdict_calls_a_narrow_win_over_the_matched_control_noise() -> None:
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
+    study.results = [
+        _result("current", 0.18, 210, 3, 4),
+        _result("persist_random_1", 0.16, 220, 3, 4),
+    ]
+    assert "inside the noise band" in _verdict(study)
+
+
+def test_verdict_warns_when_a_stale_ranking_does_just_as_well() -> None:
+    """If two-month-old scores work, the daily scan is theatre."""
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
+    study.results = [
+        _result("current", 0.18, 210, 3, 4),
+        _result("persist_random_1", 0.02, 220, 2, 4),
+        _result("stale_60", 0.19, 205, 3, 4),
+    ]
+    verdict = _verdict(study)
+    assert "STALE ranking" in verdict
+    assert "scan cadence is doing no work" in verdict
+
+
+def test_verdict_credits_timeliness_when_stale_scores_decay() -> None:
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
+    study.results = [
+        _result("current", 0.18, 210, 3, 4),
+        _result("persist_random_1", 0.02, 220, 2, 4),
+        _result("stale_60", 0.04, 205, 2, 4),
+    ]
+    assert "timeliness contributes" in _verdict(study)
+
+
+def test_a_leading_weighting_is_called_a_hypothesis_not_a_change() -> None:
     from alpha_engine.research.weighting_study import WeightingStudy, _verdict
 
     study = WeightingStudy(n_folds=5, train_bars=100, test_bars=40, horizon=20)
     study.results = [
         _result("volatility", 0.45, 200, 4, 5),
         _result("momentum", 0.05, 200, 2, 5),
-        _result("random_1", 0.10, 200, 2, 5),
-        _result("random_2", 0.12, 200, 3, 5),
+        _result("persist_random_1", 0.03, 210, 2, 5),
     ]
     verdict = _verdict(study)
-    assert "leads out of sample" in verdict
-    assert "beating random selection" in verdict
+    assert "hypothesis" in verdict
+    assert "not a change to make now" in verdict
 
 
-def test_random_arms_with_too_few_trades_are_ignored() -> None:
-    """A control that barely traded must not decide the verdict."""
+def test_verdict_flags_inconsistency_even_when_leading() -> None:
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=5, train_bars=100, test_bars=40, horizon=20)
+    study.results = [
+        _result("volatility", 0.45, 200, 1, 5),
+        _result("momentum", 0.05, 200, 1, 5),
+        _result("persist_random_1", 0.03, 210, 2, 5),
+    ]
+    assert "positive in only 1/5 folds" in _verdict(study)
+
+
+def test_thin_controls_cannot_decide_the_verdict() -> None:
+    """A control that barely traded proves nothing either way."""
     from alpha_engine.research.weighting_study import WeightingStudy, _verdict
 
     study = WeightingStudy(n_folds=5, train_bars=100, test_bars=40, horizon=20)
     study.results = [
         _result("volatility", 0.40, 200, 4, 5),
         _result("momentum", 0.02, 200, 2, 5),
-        _result("random_1", 0.90, 3, 3, 5),      # 3 trades — meaningless
+        _result("persist_random_1", 0.90, 3, 3, 5),     # 3 trades — meaningless
     ]
     verdict = _verdict(study)
-    assert "RANDOM SELECTION MATCHES" not in verdict
-    assert "leads out of sample" in verdict
-
-
-def test_verdict_separates_the_selection_and_weighting_questions() -> None:
-    """They can have different answers, and both must be reported.
-
-    Real run: every weighting beat random by ~0.15R (selection works) while
-    the weightings were indistinguishable from each other (weighting does
-    not). Reporting only the second finding buried the first.
-    """
-    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
-
-    study = WeightingStudy(n_folds=4, train_bars=374, test_bars=93, horizon=20)
-    study.results = [
-        _result("current", 0.18, 210, 3, 4),
-        _result("momentum", 0.17, 238, 4, 4),
-        _result("random_1", 0.04, 1046, 2, 4),
-        _result("random_2", 0.02, 1018, 2, 4),
-    ]
-    verdict = _verdict(study)
-    assert "no reweighting is justified" in verdict
-    assert "SELECTION" in verdict and "WEIGHTING does not" in verdict
+    assert "SELECTION ADDS NOTHING" not in verdict
+    assert "coin flip" not in verdict

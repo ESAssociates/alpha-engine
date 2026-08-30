@@ -303,6 +303,64 @@ said the same thing earlier and I under-weighted it.
 `_verdict()` now reports both findings; previously the selection result was
 silently skipped whenever the weighting arms tied.
 
+### Closing the two open caveats — what was built next
+
+Two things were wrong with the sixth run's evidence, and both are now
+addressed in code rather than in prose.
+
+**1. Turnover-matched controls.** The random arms opened ~1,020 trades to the
+real arms' ~210, because uniform random scores have no memory and re-qualify
+an asset every bar. Comparing expectancy across a 5× difference in turnover is
+not a comparison. Two surrogates now sit alongside the churning one:
+
+| Arm | What it preserves | What it removes |
+|-----|-------------------|-----------------|
+| `random_*` | nothing | information *and* memory — churns |
+| `persist_random_*` | lag-1 autocorrelation of the real composite | **information only** |
+| `stale_*` | everything: distribution, persistence, factor structure | **timeliness only** |
+
+`persist_random_*` simulates an AR(1) path per asset with phi calibrated to
+the real composite, then percentile-ranks it per date exactly as real scores
+are built. Zero information by construction, matched turnover by design — the
+fair coin flip. The report now prints a `rho` column so a reader can verify
+the match rather than take it on trust.
+
+`stale_*` shifts the real composite **backward** 60 bars. The shift is
+strictly backward; a forward shift would leak the future and flatter the
+control. It answers a question the random arms cannot: is the signal's value
+in *when* it fires? If a two-month-old ranking trades as well as today's, the
+four-hourly scan is theatre and the whole cadence is unjustified.
+
+`_verdict()` now answers three questions in order of importance — does
+selection beat a matched coin flip, is the signal timely, does the weighting
+matter — because the 2026-08-30 run showed those can have different answers
+and reporting only the last one buried the others.
+
+**2. The trade-structure sweep.** `structure_study.py` sweeps `stop_atr_mult`
+× `target_risk_reward` over identical entries across the same walk-forward
+folds. The shipped 2.0 ATR / 2.0 R:R was a reasonable default that had never
+been measured — precisely the unexamined prior this platform exists to refuse.
+
+The module is deliberately built not to answer "which cell wins?", because
+with ~200 trades per cell and a standard error near 0.09R, a twelve-cell grid
+manufactures a winner by chance nearly every time. It reports instead:
+
+- **fraction of cells profitable** — robustness across the grid is the
+  evidence. A single profitable cell among losers is noise however good it
+  looks, and the verdict says so in those words.
+- **spread between best and worst** — a flat grid means structure is a
+  property of the framework, not of a setting.
+- **edge over breakeven** — a geometry needs a `1/(1+rr)` win rate to make
+  nothing at all. A 60% win rate at 1.5 R:R is worse than 40% at 3.0, and
+  reading win rates against zero instead of against breakeven is how people
+  talk themselves into bad structures.
+- **R per 100 bars held** — a wider stop earns the same R while holding the
+  position longer, and raw expectancy hides that cost entirely.
+
+The verdict describes the grid's shape *before* naming any leader, and when a
+leader beats the shipped values it says explicitly that this is a hypothesis
+for a later out-of-sample period, **not a value to change now**.
+
 ### Standing conclusion (updated)
 
 **No capital should follow this model** — but the reason has narrowed. The

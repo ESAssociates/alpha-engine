@@ -335,6 +335,10 @@ def cmd_validate(
     from alpha_engine.research.portfolio_backtest import run_composite_backtest
     from alpha_engine.research.regime_analysis import analyse
     from alpha_engine.research.regime_candidates import evaluate_candidates
+    from alpha_engine.research.structure_study import (
+        format_structure_table,
+        run_structure_study,
+    )
     from alpha_engine.research.validation import validate
     from alpha_engine.research.weighting_study import run_weighting_study
 
@@ -492,7 +496,9 @@ def cmd_validate(
         typer.echo(f"\n{'-' * 62}\nOUT-OF-SAMPLE WEIGHTING COMPARISON")
         typer.echo("Fixed hypotheses, evaluated only on unseen folds.")
         typer.echo("Regime gate DISABLED here so the weighting is the only variable.")
-        typer.echo("random_* arms select assets at RANDOM — the sharpest control.\n")
+        typer.echo("Controls: random_* (churns), persist_random_* (turnover-MATCHED,")
+        typer.echo("the fair comparison), stale_* (real scores, deliberately late).")
+        typer.echo("The rho column is score persistence — it drives trade count.\n")
         study = run_weighting_study(panel, params, horizon=diag.horizon)
         if not study.n_folds:
             typer.echo(f"  {study.verdict}")
@@ -502,17 +508,36 @@ def cmd_validate(
                 f"test {study.test_bars} bars each)"
             )
             typer.echo(
-                f"\n{'weighting':<12} {'trades':>7} {'win':>6} {'exp R':>8} "
-                f"{'total R':>9} {'OOS IC':>8} {'+folds':>8}  what it is"
+                f"\n{'weighting':<17} {'trades':>7} {'win':>6} {'exp R':>8} "
+                f"{'total R':>9} {'OOS IC':>8} {'rho':>6} {'+folds':>8}  what it is"
             )
             for r in sorted(study.results, key=lambda x: -x.expectancy_r):
                 typer.echo(
-                    f"{r.name:<12} {r.n_trades:>7} {r.win_rate:>5.0%} "
+                    f"{r.name:<17} {r.n_trades:>7} {r.win_rate:>5.0%} "
                     f"{r.expectancy_r:>+8.2f} {r.total_r:>+9.1f} "
-                    f"{r.ic_out_of_sample:>+8.3f} "
+                    f"{r.ic_out_of_sample:>+8.3f} {r.autocorrelation:>6.2f} "
                     f"{r.folds_positive:>4}/{len(r.folds):<3}  {r.description}"
                 )
             typer.echo(f"\n  VERDICT: {study.verdict}")
+
+        # ---- trade structure ------------------------------------------
+        typer.echo(f"\n{'-' * 62}")
+        typer.echo("TRADE STRUCTURE SWEEP (out-of-sample)")
+        typer.echo("Same entries throughout — only the shape of the trade varies.")
+        typer.echo("Judge the GRID, not the winner: with ~200 trades per cell a")
+        typer.echo("best cell appears by chance. Robustness is the evidence.")
+        typer.echo("b/e = win rate this geometry needs to break even.\n")
+        structure = run_structure_study(panel, params)
+        if not structure.n_folds:
+            typer.echo(f"  {structure.verdict}")
+        else:
+            typer.echo(
+                f"folds: {structure.n_folds}  (train {structure.train_bars} / "
+                f"test {structure.test_bars} bars each)\n"
+            )
+            for line in format_structure_table(structure):
+                typer.echo(line)
+            typer.echo(f"\n  VERDICT: {structure.verdict}")
 
         typer.echo(f"\n{'=' * 62}")
         typer.echo("Read conservatively. Overlapping forward windows inflate")

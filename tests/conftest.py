@@ -38,18 +38,37 @@ from alpha_engine.market_data.schemas import Candle
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
+def _fresh_factory() -> sessionmaker:
+    engine = create_engine("sqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine, expire_on_commit=False, future=True)
+
+
 @pytest.fixture()
 def session() -> Session:
     """Fresh in-memory SQLite session per test."""
-    engine = create_engine("sqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
-    with factory() as s:
+    with _fresh_factory()() as s:
         yield s
 
 
-@pytest.fixture()
-def params() -> Parameters:
+@pytest.fixture(scope="module")
+def session_factory_module() -> sessionmaker:
+    """Module-scoped database for studies too slow to rebuild per test.
+
+    Sweeps and walk-forward studies each run dozens of backtests. Rebuilt
+    per test they make the suite slow enough that it stops being run, and
+    a suite that is not run protects nothing.
+    """
+    return _fresh_factory()
+
+
+@pytest.fixture(scope="module")
+def params_module() -> Parameters:
+    """Module-scoped copy of the same deterministic parameters."""
+    return make_params()
+
+
+def make_params() -> Parameters:
     """Deterministic parameters independent of settings.yaml."""
     return Parameters(
         market_data=MarketDataParams(
@@ -168,3 +187,9 @@ def make_candles(
         )
         p = p * 1.001 * (1 + (drift - 1) / max(n, 1))
     return out
+
+
+@pytest.fixture()
+def params() -> Parameters:
+    """Deterministic parameters, fresh per test so mutation cannot leak."""
+    return make_params()

@@ -76,6 +76,12 @@ class WeightingResult(BaseModel):
     total_r: float = 0.0
     ic_out_of_sample: float = 0.0
     folds_positive: int = 0
+    autocorrelation: float = 0.0
+    """Lag-1 persistence of this arm's scores — the driver of turnover.
+
+    Printed so a reader can verify that a control's trade count is
+    comparable for the right reason, rather than taking it on trust.
+    """
 
     @property
     def consistent(self) -> bool:
@@ -177,6 +183,79 @@ def random_score_panel(panel: ScorePanel, seed: int) -> pd.DataFrame:
     return frame.where(panel.composite.notna())
 
 
+def mean_autocorrelation(frame: pd.DataFrame, lag: int = 1) -> float:
+    """Average lag-``lag`` autocorrelation of each asset's score path.
+
+    This is the number that governs TURNOVER. A score that barely moves
+    keeps the same assets qualified for weeks; a score that re-draws every
+    bar re-qualifies constantly. The first random control ignored this and
+    opened roughly five times as many trades as the real arms, which made
+    its expectancy incomparable.
+    """
+    values = [
+        col.dropna().autocorr(lag)
+        for _, col in frame.items()
+        if col.notna().sum() > lag + 2
+    ]
+    usable = [v for v in values if np.isfinite(v)]
+    return float(np.mean(usable)) if usable else 0.0
+
+
+def _percentile_rank_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """Cross-sectional percentile per date, matching how scores are built."""
+    ranks = frame.rank(axis=1, pct=True)
+    return (ranks * 100.0).where(frame.notna())
+
+
+def persistent_random_panel(panel: ScorePanel, seed: int) -> pd.DataFrame:
+    """Random scores with the SAME persistence as the real composite.
+
+    Uniform random scores carry no information but also no memory, so they
+    churn. This surrogate fixes that: an AR(1) path per asset, with phi
+    calibrated to the real composite's lag-1 autocorrelation, then
+    percentile-ranked per date exactly as the real scores are.
+
+    The result has zero information by construction AND comparable turnover,
+    which is the only way an expectancy comparison against the real arms is
+    apples to apples.
+    """
+    rng = np.random.default_rng(seed)
+    phi = float(np.clip(mean_autocorrelation(panel.composite), -0.99, 0.99))
+    n_rows, n_cols = panel.composite.shape
+
+    noise = rng.normal(size=(n_rows, n_cols)) * np.sqrt(max(1.0 - phi**2, 1e-9))
+    path = np.empty((n_rows, n_cols))
+    path[0] = rng.normal(size=n_cols)
+    for t in range(1, n_rows):
+        path[t] = phi * path[t - 1] + noise[t]
+
+    frame = pd.DataFrame(
+        path, index=panel.composite.index, columns=panel.composite.columns
+    ).where(panel.composite.notna())
+    return _percentile_rank_rows(frame)
+
+
+def stale_score_panel(panel: ScorePanel, lag_bars: int) -> pd.DataFrame:
+    """The real composite, shifted BACKWARD in time by ``lag_bars``.
+
+    Today's decision is made on a score computed ``lag_bars`` ago. Every
+    property of the real signal is preserved — distribution, persistence,
+    turnover, factor structure — except its timeliness.
+
+    The shift is strictly backward. A forward shift would leak future
+    information into the control and make it look artificially strong.
+
+    This answers a question the random arms cannot: is the signal's value
+    in *when* it fires, or would a two-month-old ranking do just as well?
+    A control that matches the live model means the scores are not decaying,
+    which would in turn mean the daily scan cadence is unnecessary.
+    """
+    if lag_bars < 1:
+        raise ValueError("lag_bars must be >= 1 — a zero shift is the live model")
+    shifted = panel.composite.shift(lag_bars)
+    return shifted.where(panel.composite.notna())
+
+
 def _panel_with_scores(panel: ScorePanel, composite: pd.DataFrame) -> ScorePanel:
     """Clone the panel around an arbitrary composite."""
     return panel.model_copy(
@@ -216,7 +295,9 @@ def run_weighting_study(
     horizon: int = 20,
     min_folds: int = 4,
     disable_gate: bool = True,
-    n_random_controls: int = 3,
+    n_random_controls: int = 2,
+    n_persistent_controls: int = 2,
+    stale_lag_bars: int = 60,
 ) -> WeightingStudy:
     """Compare weightings on out-of-sample folds only.
 
@@ -261,15 +342,40 @@ def run_weighting_study(
     arms.extend(
         (
             f"random_{i + 1}",
-            "CONTROL: scores drawn at random — no information at all",
+            "CONTROL: random, no memory — churns, so trade count is NOT matched",
             {},
             _panel_with_scores(panel, random_score_panel(panel, seed=1000 + i)),
         )
         for i in range(n_random_controls)
     )
+    # The controls that actually settle the question. Matched persistence
+    # means matched turnover, so expectancy is comparable to the real arms.
+    arms.extend(
+        (
+            f"persist_random_{i + 1}",
+            "CONTROL: random with MATCHED persistence — the fair coin flip",
+            {},
+            _panel_with_scores(panel, persistent_random_panel(panel, seed=2000 + i)),
+        )
+        for i in range(n_persistent_controls)
+    )
+    if stale_lag_bars:
+        arms.append(
+            (
+                f"stale_{stale_lag_bars}",
+                f"CONTROL: the real composite, {stale_lag_bars} bars out of date",
+                {},
+                _panel_with_scores(panel, stale_score_panel(panel, stale_lag_bars)),
+            )
+        )
 
     for name, description, weights, variant in arms:
-        result = WeightingResult(name=name, description=description, weights=weights)
+        result = WeightingResult(
+            name=name,
+            description=description,
+            weights=weights,
+            autocorrelation=mean_autocorrelation(variant.composite),
+        )
 
         r_total = 0.0
         trades = 0
@@ -315,86 +421,110 @@ def run_weighting_study(
     return study
 
 
+CONTROL_PREFIXES = ("random_", "persist_random_", "stale_")
+MIN_CONTROL_TRADES = 30
+NOISE_MARGIN_R = 0.05
+
+
+def is_control(name: str) -> bool:
+    """Control arms measure the null; they are never candidates to ship."""
+    return name.startswith(CONTROL_PREFIXES)
+
+
 def _verdict(study: WeightingStudy) -> str:
     """State what the folds support — and refuse to overclaim.
 
-    The random controls are checked FIRST. If selecting assets at random
-    earns what the model earns, the ranking is not contributing and no
-    weighting question is worth answering.
+    Three questions, answered in order of how much they matter:
+
+    1. Does selection beat an equally-persistent coin flip? If not,
+       nothing else in this study is worth reading.
+    2. Is the signal timely, or would a stale ranking do as well?
+    3. Does the choice of weights matter among the real arms?
+
+    They can have different answers. The 2026-08-30 run found yes to (1)
+    and no to (3), and reporting only (3) buried the more useful result.
     """
-    randoms = [r for r in study.results if r.name.startswith("random_")]
-    real = [r for r in study.results if not r.name.startswith("random_")]
+    real = [r for r in study.results if not is_control(r.name)]
     if not real:
         return "no results"
 
     ranked = sorted(real, key=lambda r: r.expectancy_r, reverse=True)
     best = ranked[0]
-    if best.n_trades < 30:
+    if best.n_trades < MIN_CONTROL_TRADES:
         return _ic_only_verdict(study, best.n_trades)
 
-    # --- the sharpest test: does selection beat chance? ---------------
-    usable_randoms = [r for r in randoms if r.n_trades >= 30]
-    rand_mean = 0.0
-    if usable_randoms:
-        rand_exp = [r.expectancy_r for r in usable_randoms]
-        rand_mean = float(np.mean(rand_exp))
-        rand_best = max(rand_exp)
-        if best.expectancy_r <= rand_best:
+    def usable(prefix: str) -> list[WeightingResult]:
+        return [
+            r
+            for r in study.results
+            if r.name.startswith(prefix) and r.n_trades >= MIN_CONTROL_TRADES
+        ]
+
+    parts: list[str] = []
+
+    # --- 1. selection vs a turnover-matched coin flip -----------------
+    matched = usable("persist_random_")
+    if matched:
+        best_matched = max(matched, key=lambda r: r.expectancy_r)
+        margin = best.expectancy_r - best_matched.expectancy_r
+        if margin <= 0:
             return (
-                f"RANDOM SELECTION MATCHES THE MODEL. Best weighting "
-                f"({best.name}) earns {best.expectancy_r:+.2f}R; random scores "
-                f"earn {rand_mean:+.2f}R on average and up to {rand_best:+.2f}R. "
-                f"The ranking is not contributing — whatever expectancy exists "
-                f"comes from the trade structure (stop distance, reward-to-risk, "
-                f"exits), not from choosing assets"
+                f"SELECTION ADDS NOTHING. The best weighting ({best.name}, "
+                f"{best.expectancy_r:+.2f}R) does not beat a random score with "
+                f"matched persistence ({best_matched.expectancy_r:+.2f}R over "
+                f"{best_matched.n_trades} trades). Whatever expectancy exists "
+                f"comes from the trade structure — stop distance, reward-to-risk, "
+                f"exits — not from choosing assets"
             )
-        if best.expectancy_r - rand_mean < 0.05:
-            return (
-                f"{best.name} ({best.expectancy_r:+.2f}R) is within 0.05R of "
-                f"random selection ({rand_mean:+.2f}R); selection adds nothing "
-                f"measurable on this sample"
+        if margin < NOISE_MARGIN_R:
+            parts.append(
+                f"selection beats a turnover-matched coin flip by only "
+                f"{margin:+.2f}R — inside the noise band"
+            )
+        else:
+            parts.append(
+                f"selection beats a turnover-matched coin flip by {margin:+.2f}R "
+                f"({best.expectancy_r:+.2f}R vs {best_matched.expectancy_r:+.2f}R)"
             )
 
-    # Reaching here means selection DID beat chance. Say so explicitly —
-    # the weighting question and the selection question have different
-    # answers, and reporting only the first one hides the second.
-    rand_note = ""
-    if usable_randoms:
-        rand_note = (
-            f"; but every real arm beats random selection "
-            f"({rand_mean:+.2f}R avg, {min(r.n_trades for r in usable_randoms)}-"
-            f"{max(r.n_trades for r in usable_randoms)} trades), so SELECTION "
-            f"contributes even though WEIGHTING does not"
-        )
+    # --- 2. is the signal timely? -------------------------------------
+    stale = usable("stale_")
+    if stale:
+        st = stale[0]
+        if st.expectancy_r >= best.expectancy_r:
+            parts.append(
+                f"but a STALE ranking ({st.name}) does just as well "
+                f"({st.expectancy_r:+.2f}R) — the scores are not decaying, so "
+                f"the scan cadence is doing no work"
+            )
+        else:
+            parts.append(
+                f"the stale control decays to {st.expectancy_r:+.2f}R, so "
+                f"timeliness contributes"
+            )
 
+    # --- 3. does the weighting matter? --------------------------------
     control = next((r for r in real if r.name == "momentum"), None)
-    if control is not None and control.n_trades >= 30:
-        margin = best.expectancy_r - control.expectancy_r
-        if margin < 0.05:
-            return (
-                f"the zero-signal control ({control.expectancy_r:+.2f}R) matches "
-                f"the best weighting ({best.expectancy_r:+.2f}R); differences are "
-                f"noise and no reweighting is justified{rand_note}"
+    if control is not None and control.n_trades >= MIN_CONTROL_TRADES:
+        if best.expectancy_r - control.expectancy_r < NOISE_MARGIN_R:
+            parts.append(
+                f"WEIGHTING does not matter: the zero-IC arm ({control.name}, "
+                f"{control.expectancy_r:+.2f}R) matches the best "
+                f"({best.expectancy_r:+.2f}R), so no reweighting is justified"
+            )
+        elif best.consistent:
+            parts.append(
+                f"{best.name} leads ({best.expectancy_r:+.2f}R, positive in "
+                f"{best.folds_positive}/{len(best.folds)} folds) — a hypothesis "
+                f"for the next out-of-sample period, not a change to make now"
+            )
+        else:
+            parts.append(
+                f"{best.name} leads on average ({best.expectancy_r:+.2f}R) but is "
+                f"positive in only {best.folds_positive}/{len(best.folds)} folds"
             )
 
-    if not best.consistent:
-        return (
-            f"{best.name} leads on average ({best.expectancy_r:+.2f}R) but is "
-            f"positive in only {best.folds_positive}/{len(best.folds)} folds; "
-            f"not consistent enough to act on"
-        )
-    margin_note = ""
-    if usable_randoms:
-        margin_note = (
-            f", beating random selection by "
-            f"{best.expectancy_r - float(np.mean([r.expectancy_r for r in usable_randoms])):+.2f}R"
-        )
-    return (
-        f"{best.name} leads out of sample ({best.expectancy_r:+.2f}R across "
-        f"{best.n_trades} trades, positive in {best.folds_positive}/"
-        f"{len(best.folds)} folds{margin_note}) — worth a further out-of-sample "
-        f"period before changing production weights"
-    )
+    return "; ".join(parts) if parts else "no usable comparison"
 
 
 def _ic_only_verdict(study: WeightingStudy, n_trades: int) -> str:
