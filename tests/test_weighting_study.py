@@ -537,3 +537,60 @@ def test_thin_controls_cannot_decide_the_verdict() -> None:
     verdict = _verdict(study)
     assert "SELECTION ADDS NOTHING" not in verdict
     assert "coin flip" not in verdict
+
+
+def test_effective_phi_matches_persistence_at_the_longer_horizon(session, params) -> None:
+    """Lag-1 calibration under-persists: rho(k) = phi**k decays too fast.
+
+    A phi fitted to adjacent bars reproduced only 0.93**20 = 0.23 of the
+    real 20-bar persistence, so the surrogate re-qualified assets about
+    twice as often as the real scores and traded twice as much.
+    """
+    from alpha_engine.research.weighting_study import (
+        effective_phi,
+        mean_autocorrelation,
+        persistent_random_panel,
+    )
+
+    seed_panel_universe(session, n_assets=8, n_bars=400)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=4)
+
+    phi_long = effective_phi(panel.composite, lag=20)
+    phi_short = mean_autocorrelation(panel.composite, lag=1)
+    assert phi_long >= phi_short - 0.02      # never LESS sticky
+
+    real_20 = mean_autocorrelation(panel.composite, 20)
+    surrogate_20 = mean_autocorrelation(persistent_random_panel(panel, seed=1), 20)
+    naive_20 = phi_short**20
+    assert abs(surrogate_20 - real_20) < abs(naive_20 - real_20) + 0.05
+
+
+def test_effective_phi_recovers_a_known_ar1() -> None:
+    """Constructed AR(1): the estimator must return the phi it was built with."""
+    import numpy as np
+
+    from alpha_engine.research.weighting_study import effective_phi
+
+    rng = np.random.default_rng(0)
+    phi = 0.9
+    n = 4000
+    x = np.empty(n)
+    x[0] = rng.normal()
+    for t in range(1, n):
+        x[t] = phi * x[t - 1] + rng.normal() * np.sqrt(1 - phi**2)
+    frame = pd.DataFrame({f"A{i}": x for i in range(3)})
+    assert abs(effective_phi(frame, lag=20) - phi) < 0.05
+
+
+def test_effective_phi_falls_back_when_memory_is_absent() -> None:
+    """White noise has no 20-bar persistence; the estimator must not blow up."""
+    import numpy as np
+
+    from alpha_engine.research.weighting_study import effective_phi
+
+    rng = np.random.default_rng(1)
+    frame = pd.DataFrame(rng.normal(size=(500, 4)), columns=list("abcd"))
+    phi = effective_phi(frame, lag=20)
+    assert -0.99 <= phi <= 0.99
+    assert phi < 0.5

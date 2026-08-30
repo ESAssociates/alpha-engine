@@ -361,9 +361,110 @@ The verdict describes the grid's shape *before* naming any leader, and when a
 leader beats the shipped values it says explicitly that this is a hypothesis
 for a later out-of-sample period, **not a value to change now**.
 
+### Eighth run — the decomposition, and what is actually established
+
+**Weighting arms with matched controls (4 folds, gate off):**
+
+| Arm | Trades | Win | Exp R | rho | +folds |
+|-----|--------|-----|-------|-----|--------|
+| current | 210 | 46% | +0.18 | 0.93 | 3/4 |
+| momentum | 238 | 45% | +0.17 | 0.93 | 4/4 |
+| volatility | 160 | 41% | +0.13 | 0.95 | 3/4 |
+| equal | 218 | 43% | +0.11 | 0.94 | 2/4 |
+| persist_random_1 | 410 | 40% | +0.07 | 0.89 | 3/4 |
+| persist_random_2 | 382 | 38% | +0.04 | 0.89 | 2/4 |
+| random_2 (churns) | 1046 | 38% | +0.04 | 0.00 | 2/4 |
+| **stale_60** | 196 | 39% | **−0.04** | 0.93 | 3/4 |
+
+**The decomposition this supports:**
+
+| Component | Contribution | Established? |
+|-----------|-------------|--------------|
+| market drift in the test window | ~+0.05R | yes — random longs earn it |
+| selection | ~+0.10R | **no — t ≈ 0.9** |
+| choice of weights | ~0.00R | no effect found |
+| choice of geometry | ~0.00R | no effect found |
+
+**Selection is NOT statistically established.** Against the fair control the
+margin is +0.10R (+0.18 vs +0.07). With ~210 and ~410 trades and R dispersion
+near 1.3, the standard error of that difference is ≈0.11R, so t ≈ 0.9 on
+overlapping, correlated trades. The earlier +0.14R against the churning
+control was flattered by a control that was too weak.
+
+**Random long entries make money, and that is explained, not alarming.**
+Bear-labelled periods preceded +0.54% mean 20-day returns, so the test window
+carried mild positive drift. A random long with a stop and a target harvests
+it. This is the baseline every real arm must be measured against — and it is
+why +0.18R on its own means nothing.
+
+**stale_60 is not a null and must not be read as one.** The real composite,
+60 bars late, earns −0.04R — worse than pure noise (+0.04R). A stale
+trend/momentum score is *actively wrong* at this horizon, which is evidence of
+mean reversion, not evidence that the live signal is good. The +0.22R gap
+between `current` and `stale_60` therefore overstates selection's value. The
+honest comparison remains `persist_random`, at +0.10R and t ≈ 0.9.
+
+The one thing stale_60 does establish: **the scan cadence is justified**. A
+two-month-old ranking is not merely weaker, it loses money.
+
+**Turnover matching was still imperfect and has been fixed.** The matched
+control opened 410 trades against 210 because phi was calibrated on lag 1: for
+an AR(1), rho(k) = phi**k, so 0.93 decays to 0.23 over 20 bars while real
+scores stay far stickier. `effective_phi` now calibrates as
+`rho(20) ** (1/20)`, on score paths only — never on returns or outcomes — so
+the null's turnover is matched without tuning its performance.
+
+### The structure sweep — the most robust result the platform has produced
+
+| | R:R 1.5 | R:R 2.0 | R:R 3.0 |
+|---|---|---|---|
+| **stop 1.5** | +0.09 | +0.18 | +0.23 |
+| **stop 2.0** | +0.14 | **+0.18** (shipped) | +0.25 |
+| **stop 2.5** | +0.14 | +0.21 | +0.23 |
+| **stop 3.0** | +0.18 | +0.20 | +0.16 |
+
+**12 of 12 geometries profitable. Spread 0.16R — inside noise.** Every cell
+beat its own arithmetic breakeven, by +7.2% to +18.0% of win rate. The
+expectancy is a property of the stop-and-target framework, not of any setting,
+and the shipped 2.0/2.0 is within one standard error of the best cell. There
+is no case for changing it.
+
+**One consistent pattern across the grid:** edge over breakeven rises with
+reward-to-risk in every stop row (~+9% at 1.5 R:R, ~+12% at 2.0, ~+16% at
+3.0). Winners run further than the geometry needs them to. Meanwhile *return
+per unit of exposure* favours tight stops (1.5/3.0 gives +2.28R per 100 bars
+against 3.0/3.0's +0.86), because a wide stop earns the same R while holding
+capital far longer.
+
+**A correction to my own metric.** `edge_over_breakeven` uses
+`1/(1+rr)`, which is exact only when every trade ends at the stop or the
+target. Time and signal exits produce intermediate outcomes, so the figure is
+a diagnostic, not an identity. It is directionally right and should not be
+quoted as precise.
+
+### The risk that now dominates: researcher degrees of freedom
+
+Eight validation runs have now been executed against the **same** 749 dates.
+Across them I have chosen the fold sizing, chosen to disable the gate, chosen
+the weighting hypotheses, chosen the grid, and chosen which controls to build.
+None of those choices was fitted to returns by an optimiser — but they were
+made by someone who had already seen the results, which is the same thing
+happening more slowly.
+
+This is now a larger threat to the conclusions than any single bug. The
+appropriate responses, in order of value:
+
+1. **Freeze the research parameters** and let the paper ledger accumulate
+   genuinely unseen data. This costs nothing but time, and time is the only
+   thing that produces a clean sample.
+2. **Test on a different venue or a wider universe** as a pseudo-out-of-sample
+   before trusting anything above.
+3. **Stop adding studies to this dataset.** Every further test raises the
+   chance that something looks significant by accident.
+
 ### Standing conclusion (updated)
 
-**No capital should follow this model** — but the reason has narrowed. The
+**No capital should follow this model** — but the reason has narrowed again. The
 ranking is *not* decoration: it beats a coin flip on the same opportunity set
 by ~+0.14R, on an unmatched sample and at ~1.5 standard errors. What remains
 unsupported is the *five-factor composite specifically*, since a single

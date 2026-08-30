@@ -201,13 +201,36 @@ def mean_autocorrelation(frame: pd.DataFrame, lag: int = 1) -> float:
     return float(np.mean(usable)) if usable else 0.0
 
 
+def effective_phi(frame: pd.DataFrame, lag: int = 20) -> float:
+    """AR(1) coefficient that reproduces persistence at a LONGER horizon.
+
+    Calibrating on lag 1 was not enough. The first matched control still
+    opened 410 trades against the real arms' 210, because real scores have
+    longer memory than an AR(1) fitted to adjacent bars: for a true AR(1),
+    rho(k) = phi**k, so a phi of 0.93 decays to 0.23 over 20 bars while the
+    real composite stays far stickier than that. The surrogate therefore
+    crossed the qualifying threshold about twice as often.
+
+    Matching at the horizon that governs re-qualification fixes it:
+    ``phi = rho(lag) ** (1 / lag)``. This is calibrated on the score paths
+    alone and never on returns or trade outcomes, so it tunes the null's
+    turnover without tuning its performance.
+    """
+    rho = mean_autocorrelation(frame, lag)
+    if not np.isfinite(rho) or rho <= 0.0:
+        return float(np.clip(mean_autocorrelation(frame, 1), -0.99, 0.99))
+    return float(np.clip(rho ** (1.0 / lag), -0.999, 0.999))
+
+
 def _percentile_rank_rows(frame: pd.DataFrame) -> pd.DataFrame:
     """Cross-sectional percentile per date, matching how scores are built."""
     ranks = frame.rank(axis=1, pct=True)
     return (ranks * 100.0).where(frame.notna())
 
 
-def persistent_random_panel(panel: ScorePanel, seed: int) -> pd.DataFrame:
+def persistent_random_panel(
+    panel: ScorePanel, seed: int, calibration_lag: int = 20
+) -> pd.DataFrame:
     """Random scores with the SAME persistence as the real composite.
 
     Uniform random scores carry no information but also no memory, so they
@@ -220,7 +243,7 @@ def persistent_random_panel(panel: ScorePanel, seed: int) -> pd.DataFrame:
     apples to apples.
     """
     rng = np.random.default_rng(seed)
-    phi = float(np.clip(mean_autocorrelation(panel.composite), -0.99, 0.99))
+    phi = effective_phi(panel.composite, calibration_lag)
     n_rows, n_cols = panel.composite.shape
 
     noise = rng.normal(size=(n_rows, n_cols)) * np.sqrt(max(1.0 - phi**2, 1e-9))
