@@ -58,9 +58,10 @@ def test_cycle_is_idempotent_for_open_positions(session, params) -> None:
     second = pipeline.run(session)
 
     assert first.n_paper_opened >= 1
-    assert second.n_paper_opened == 0          # same symbols already open
+    assert second.n_paper_opened == 0          # same symbols already live
     trader = PaperTrader(p)
-    assert len(trader.open_positions(session)) == first.n_paper_opened
+    # Positions are pending until a bar prints after the signal.
+    assert len(trader.live_positions(session)) == first.n_paper_opened
 
 
 def test_cycle_report_renders(session, params) -> None:

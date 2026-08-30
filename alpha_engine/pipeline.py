@@ -15,9 +15,11 @@ from sqlalchemy.orm import Session
 from alpha_engine.config import Parameters, get_parameters
 from alpha_engine.core.logging import get_logger
 from alpha_engine.market_data.ingestion import IngestionService
+from alpha_engine.notifications.policy import should_send_watchlist
 from alpha_engine.notifications.telegram import (
     TelegramNotifier,
     format_cycle_summary,
+    format_position_event,
     format_signal,
 )
 from alpha_engine.scoring.engine import ScoringEngine
@@ -70,21 +72,37 @@ class Pipeline:
         generator = SignalGenerator(self._params)
         scan = ScoringEngine(self._params).scan(session)
         signals: list[TradeSignal] = generator.generate(session, scan)
-        watchlist: list[TradeSignal] = generator.watchlist(session, scan)
+        watchlist: list[TradeSignal] = generator.watchlist(
+            session, scan, n_signals=len(signals)
+        )
 
         trader = PaperTrader(self._params)
-        closed = trader.update(session)          # manage existing positions first
+        closed = trader.update(session)          # fill pending, manage open
         opened = trader.open_from_signals(session, signals)
         ledger = trader.ledger_stats(session)
 
-        messages = [
-            format_cycle_summary(
-                scan.regime, len(scan.scores), len(signals),
-                len(opened), len(closed), ledger, len(watchlist),
-            ),
-            *[format_signal(s) for s in signals],
-            *[format_signal(w) for w in watchlist],
-        ]
+        # ---- decide what is worth saying ------------------------------
+        summary = format_cycle_summary(
+            scan.regime, len(scan.scores), len(signals),
+            len(opened), len(closed), ledger, len(watchlist),
+        )
+        messages = [summary]
+
+        # Signals and position events are always newsworthy.
+        messages.extend(format_signal(s) for s in signals)
+        messages.extend(format_position_event(t, session) for t in closed)
+
+        # Watchlist repeats are not. Send on change, or once daily.
+        send_watch, why = should_send_watchlist(
+            session, [w.symbol for w in watchlist]
+        )
+        if watchlist and send_watch:
+            log.info("watchlist notified: %s", why)
+            messages.extend(format_signal(w) for w in watchlist)
+        elif watchlist:
+            log.info("watchlist suppressed: %s", why)
+            messages[0] = summary + f"\nwatchlist unchanged ({len(watchlist)} names)"
+
         sent = self._notifier.send_many(messages)
 
         summary = CycleSummary(

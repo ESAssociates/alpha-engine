@@ -121,10 +121,19 @@ class PaperTrade(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), index=True)
-    status: Mapped[str] = mapped_column(String(8), default="open")  # open|closed
+    # pending -> awaiting the next bar's open (no fill yet)
+    # open    -> filled and being managed
+    # closed  -> realized
+    status: Mapped[str] = mapped_column(String(8), default="pending")
 
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    #: Price at the moment the signal formed (a bar CLOSE). Kept for
+    #: analysis of the gap between decision price and achievable fill.
+    signal_price: Mapped[float] = mapped_column(Float, default=0.0)
+    #: Actual fill price including slippage. Zero while pending.
     entry_price: Mapped[float] = mapped_column(Float)
+    #: Round-trip costs charged to this trade.
+    fees_usd: Mapped[float] = mapped_column(Float, default=0.0)
     stop_price: Mapped[float] = mapped_column(Float)
     target_price: Mapped[float] = mapped_column(Float)
     quantity: Mapped[float] = mapped_column(Float)
@@ -139,6 +148,21 @@ class PaperTrade(Base):
     exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     exit_reason: Mapped[str] = mapped_column(String(16), default="")
     pnl_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class NotificationState(Base):
+    """What was last announced, so repeats can be suppressed.
+
+    A channel that repeats identical content six times a day trains the
+    reader to ignore it — at which point the one message that mattered
+    is missed too. This table lets the notifier speak only on change.
+    """
+
+    __tablename__ = "notification_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class IngestionRun(Base):

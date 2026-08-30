@@ -63,7 +63,7 @@ def _signal_card(s: TradeSignal) -> str:
 
 
 def _performance_section(perf: LedgerPerformance) -> str:
-    if perf.n_closed == 0 and perf.n_open == 0:
+    if perf.n_closed == 0 and perf.n_open == 0 and perf.n_pending == 0:
         return (
             '<p class="muted">No paper trades yet. The ledger begins recording '
             "as soon as the regime permits signals.</p>"
@@ -74,6 +74,8 @@ def _performance_section(perf: LedgerPerformance) -> str:
     kpis = "".join([
         _kpi("closed trades", f"{perf.n_closed}"),
         _kpi("open", f"{perf.n_open}"),
+        _kpi("pending fill", f"{perf.n_pending}"),
+        _kpi("costs paid", f"${perf.total_fees_usd:,.2f}"),
         _kpi("total pnl", f"${perf.total_pnl_usd:,.2f}", pnl_cls),
         _kpi("return", f"{perf.return_pct:+.2f}%", pnl_cls),
         _kpi("win rate", f"{perf.win_rate:.0%}"),

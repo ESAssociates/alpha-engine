@@ -38,5 +38,13 @@ def get_session_factory(engine: Engine | None = None) -> sessionmaker[Session]:
 
 
 def init_db(engine: Engine | None = None) -> None:
-    """Create all tables. Idempotent; safe to call at startup."""
-    Base.metadata.create_all(engine or get_engine())
+    """Create tables and add any newly-introduced columns.
+
+    Idempotent and additive: safe to call at every startup, and safe
+    against a long-lived database that predates recent model changes.
+    """
+    from alpha_engine.database.migrate import ensure_columns
+
+    target = engine or get_engine()
+    Base.metadata.create_all(target)
+    ensure_columns(target)

@@ -166,15 +166,51 @@ def test_watchlist_appears_only_in_blocked_regime(session, params) -> None:
         assert "WATCHLIST ONLY" in w.reasoning[0]
 
 
-def test_no_watchlist_when_regime_permits(session, params) -> None:
-    """Bull regime: real signals are the answer, watchlist stays empty."""
+def test_no_watchlist_when_signals_exist(session, params) -> None:
+    """If actionable signals exist, near-misses are noise."""
     seed_bull_universe(session)
     p = make_scan_params(params)
     p.signals.min_composite = {"bull": 0.0, "neutral": 0.0, "bear": 101.0}
     scan = ScoringEngine(p).scan(session, persist=False)
     gen = SignalGenerator(p)
-    assert gen.generate(session, scan)
-    assert gen.watchlist(session, scan) == []
+    signals = gen.generate(session, scan)
+    assert signals
+    assert gen.watchlist(session, scan, n_signals=len(signals)) == []
+
+
+def test_near_miss_watchlist_when_threshold_not_met(session, params) -> None:
+    """The silence bug: no signals AND no watchlist left nothing to read."""
+    seed_bull_universe(session)
+    p = make_scan_params(params)
+    # Threshold nobody reaches, but near-misses should still surface.
+    p.signals.min_composite = {"bull": 99.0, "neutral": 99.0, "bear": 101.0}
+    p.signals.watchlist_min_composite = 0.0
+    p.signals.watchlist_near_miss_margin = 99.0
+    scan = ScoringEngine(p).scan(session, persist=False)
+
+    gen = SignalGenerator(p)
+    assert gen.generate(session, scan) == []
+    watch = gen.watchlist(session, scan, n_signals=0)
+    assert watch, "near-misses must be published when nothing qualifies"
+    assert all(w.actionable is False for w in watch)
+    assert "short by" in watch[0].reasoning[0]
+    assert "threshold" in watch[0].reasoning[0]
+
+
+def test_watchlist_states_regime_block_in_bear(session, params) -> None:
+    rng = np.random.default_rng(41)
+    n = 80
+    jitter = lambda: 1 + rng.normal(0, 0.003, n)  # noqa: E731
+    seed_asset(session, "BTC", 500 * 0.985 ** np.arange(n) * jitter())
+    seed_asset(session, "AAA", 50 * 1.02 ** np.arange(n) * jitter())
+    session.commit()
+
+    p = make_scan_params(params)
+    p.signals.watchlist_min_composite = 0.0
+    scan = ScoringEngine(p).scan(session, persist=False)
+    watch = SignalGenerator(p).watchlist(session, scan, n_signals=0)
+    assert watch
+    assert "BEAR regime blocks new longs" in watch[0].reasoning[0]
 
 
 def test_watchlist_never_paper_traded(session, params) -> None:

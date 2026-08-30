@@ -13,6 +13,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from alpha_engine.config import get_settings
 from alpha_engine.core.logging import get_logger
+from alpha_engine.notifications.policy import heartbeat_line
 from alpha_engine.scoring.schemas import RegimeState
 from alpha_engine.signals.schemas import TradeSignal
 
@@ -45,6 +46,28 @@ def format_signal(signal: TradeSignal) -> str:
     return "\n".join(lines)
 
 
+def format_position_event(trade, session) -> str:
+    """A closed paper position — always newsworthy, never suppressed."""
+    from alpha_engine.database.models import Asset
+
+    asset = session.get(Asset, trade.asset_id)
+    symbol = asset.symbol if asset else "?"
+    pnl = trade.pnl_usd or 0.0
+    risk = (trade.entry_price - trade.stop_price) * (trade.quantity or 0.0)
+    r_mult = pnl / risk if risk > 0 else 0.0
+    verdict = "WIN" if pnl > 0 else "LOSS"
+    return "\n".join(
+        [
+            f"CLOSED {symbol} — {verdict} ({trade.exit_reason})",
+            f"entry  {trade.entry_price:,.6f}",
+            f"exit   {(trade.exit_price or 0):,.6f}",
+            f"pnl    ${pnl:,.2f}  ({r_mult:+.2f}R)",
+            f"fees   ${trade.fees_usd or 0:,.2f}",
+            f"held   {trade.bars_held} bars",
+        ]
+    )
+
+
 def format_watchlist_note(n: int, regime: str) -> str:
     """Explains why watchlist entries exist, so they are never misread."""
     return (
@@ -66,16 +89,21 @@ def format_cycle_summary(
 ) -> str:
     """Header message summarizing one full cycle."""
     watch = f" | watchlist: {n_watchlist}" if n_watchlist else ""
+    pending = ledger.get("pending", 0)
+    pending_txt = f", {pending:.0f} pending fill" if pending else ""
+    fees = ledger.get("total_fees_usd", 0)
     return "\n".join(
         [
             "Alpha Engine cycle complete",
+            heartbeat_line(),
             f"regime: {regime.description}",
             f"scored: {n_scored} assets | signals: {n_signals}{watch} | "
             f"paper opened: {n_opened} | closed: {n_closed}",
-            f"ledger: {ledger.get('open', 0):.0f} open, "
+            f"ledger: {ledger.get('open', 0):.0f} open{pending_txt}, "
             f"{ledger.get('closed', 0):.0f} closed, "
             f"win rate {ledger.get('win_rate', 0):.0%}, "
-            f"total pnl ${ledger.get('total_pnl_usd', 0):,.2f}",
+            f"pnl ${ledger.get('total_pnl_usd', 0):,.2f} "
+            f"(after ${fees:,.2f} costs)",
         ]
     )
 

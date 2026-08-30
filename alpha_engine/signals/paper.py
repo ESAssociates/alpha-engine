@@ -1,15 +1,24 @@
 """Paper-trading ledger: signals become tracked simulated positions.
 
-Exit rules are IDENTICAL to the backtest engine's, deliberately:
-stop first on ambiguous bars, then target, then time stop. A ledger
-managed more optimistically than the backtester would make live results
-incomparable to research results, which defeats its purpose.
+Fidelity rules — identical to the backtest engine, on purpose:
+
+- A signal forms on a bar CLOSE and fills at the NEXT bar's OPEN. You
+  cannot buy at a price that has already printed, and a ledger that
+  pretends otherwise reports profits nobody could have captured.
+- Slippage always moves price against the trader; fees are charged on
+  both sides. Cost parameters are read from ``backtest`` config so
+  there is exactly ONE cost model in the platform — paper results and
+  backtest results stay directly comparable by construction.
+- If a bar touches both stop and target, the STOP is assumed hit first.
+- Stop and target are re-derived from the ACTUAL fill so the declared
+  risk/reward geometry survives any gap between close and open.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -28,40 +37,55 @@ class PaperTrader:
 
     def __init__(self, params: Parameters | None = None) -> None:
         self._params = params or get_parameters()
+        costs = self._params.backtest
+        self._fee = costs.fee_bps_per_side / 10_000.0
+        self._slip = costs.slippage_bps / 10_000.0
 
     # ------------------------------------------------------------------
     def open_positions(self, session: Session) -> list[PaperTrade]:
-        """All currently open paper trades."""
+        """Filled positions currently being managed."""
         return list(
             session.scalars(select(PaperTrade).where(PaperTrade.status == "open"))
+        )
+
+    def pending_positions(self, session: Session) -> list[PaperTrade]:
+        """Signals awaiting their next-open fill."""
+        return list(
+            session.scalars(select(PaperTrade).where(PaperTrade.status == "pending"))
+        )
+
+    def live_positions(self, session: Session) -> list[PaperTrade]:
+        """Everything committed but not yet realized (pending + open)."""
+        return list(
+            session.scalars(
+                select(PaperTrade).where(PaperTrade.status.in_(("pending", "open")))
+            )
         )
 
     # ------------------------------------------------------------------
     def open_from_signals(
         self, session: Session, signals: list[TradeSignal]
     ) -> list[PaperTrade]:
-        """Open paper positions for signals that pass portfolio limits.
+        """Record signals as PENDING positions, to be filled next bar.
 
-        Dedupe rule: at most one open position per asset — a fresh signal
-        for an already-open symbol is recorded nowhere (the original
-        thesis is still being tested).
+        Dedupe rule: at most one live position per asset — a fresh signal
+        for a symbol already pending or open is ignored, because the
+        original thesis is still being tested.
         """
         risk = self._params.risk
         opened: list[PaperTrade] = []
-        current = self.open_positions(session)
-        open_symbols = {
-            session.get(Asset, t.asset_id).symbol for t in current
-        }
+        current = self.live_positions(session)
+        live_symbols = {session.get(Asset, t.asset_id).symbol for t in current}
         exposure = sum(t.size_usd for t in current)
 
         for signal in signals:
             if not signal.actionable:
-                # Watchlist entries are analysis, not trades. Guarding here
+                # Watchlist entries are analysis, not trades. Guarded here
                 # as well as at the call site: a non-actionable idea must
                 # never reach the ledger by any path.
                 continue
-            if signal.symbol in open_symbols:
-                log.info("%s: position already open, signal skipped", signal.symbol)
+            if signal.symbol in live_symbols:
+                log.info("%s: position already live, signal skipped", signal.symbol)
                 continue
             allowed, reason = portfolio_capacity(
                 len(current) + len(opened), exposure, risk.paper_capital_usd, risk
@@ -75,11 +99,13 @@ class PaperTrader:
                 continue
             trade = PaperTrade(
                 asset_id=asset.id,
+                status="pending",
                 opened_at=signal.created_at,
-                entry_price=signal.entry_price,
+                signal_price=signal.entry_price,
+                entry_price=0.0,          # unknown until the next bar opens
                 stop_price=signal.stop_price,
                 target_price=signal.target_price,
-                quantity=signal.position_size_usd / signal.entry_price,
+                quantity=0.0,
                 size_usd=signal.position_size_usd,
                 regime_at_entry=signal.regime,
                 composite_at_entry=signal.composite_score,
@@ -89,23 +115,29 @@ class PaperTrader:
             session.add(trade)
             opened.append(trade)
             exposure += trade.size_usd
-            open_symbols.add(signal.symbol)
+            live_symbols.add(signal.symbol)
 
         session.commit()
         if opened:
-            log.info("paper: opened %d position(s)", len(opened))
+            log.info("paper: %d signal(s) queued for next-open fill", len(opened))
         return opened
 
     # ------------------------------------------------------------------
     def update(self, session: Session, timeframe: str | None = None) -> list[PaperTrade]:
-        """Manage all open positions against bars newer than entry.
+        """Fill pending signals, then manage open positions.
 
-        Applies, per new bar in order: stop (low touches), target (high
-        touches), time stop. Returns positions closed by this update.
+        Returns positions closed by this update.
         """
         tf = timeframe or self._params.scoring.timeframe
-        max_hold = self._params.risk.max_holding_bars
         closed: list[PaperTrade] = []
+
+        for trade in self.pending_positions(session):
+            asset = session.get(Asset, trade.asset_id)
+            try:
+                df = load_bars(session, asset.symbol, tf)
+            except ValueError:
+                continue
+            self._try_fill(trade, df, asset.symbol)
 
         for trade in self.open_positions(session):
             asset = session.get(Asset, trade.asset_id)
@@ -113,30 +145,8 @@ class PaperTrader:
                 df = load_bars(session, asset.symbol, tf)
             except ValueError:
                 continue
-            opened_at = trade.opened_at
-            if opened_at.tzinfo is None:  # sqlite drops tzinfo; stored as UTC
-                opened_at = opened_at.replace(tzinfo=timezone.utc)
-            new_bars = df[df["ts"] > opened_at]
-
-            # Recount from zero every update: new_bars always spans the
-            # full period since entry, so this is idempotent across runs.
-            bars_held = 0
-            for bars_held, (_, bar) in enumerate(new_bars.iterrows(), start=1):
-                exit_price: float | None = None
-                reason = ""
-                if float(bar["low"]) <= trade.stop_price:
-                    exit_price, reason = trade.stop_price, "stop"
-                elif float(bar["high"]) >= trade.target_price:
-                    exit_price, reason = trade.target_price, "target"
-                elif bars_held >= max_hold:
-                    exit_price, reason = float(bar["close"]), "time"
-
-                if exit_price is not None:
-                    self._close(trade, exit_price, bar["ts"], reason, bars_held)
-                    closed.append(trade)
-                    break
-            else:
-                trade.bars_held = bars_held
+            if self._manage(trade, df):
+                closed.append(trade)
 
         session.commit()
         if closed:
@@ -144,20 +154,93 @@ class PaperTrader:
         return closed
 
     # ------------------------------------------------------------------
-    @staticmethod
+    def _try_fill(self, trade: PaperTrade, df: pd.DataFrame, symbol: str) -> bool:
+        """Fill a pending trade at the first bar opening after the signal."""
+        after = df[df["ts"] > _aware(trade.opened_at)]
+        if after.empty:
+            return False  # next bar has not printed yet; stay pending
+
+        bar = after.iloc[0]
+        fill = float(bar["open"]) * (1 + self._slip)
+        if fill <= 0:
+            return False
+
+        # Preserve declared geometry relative to the achieved fill.
+        risk_per_unit = trade.signal_price - trade.stop_price
+        reward_per_unit = trade.target_price - trade.signal_price
+        if risk_per_unit <= 0:
+            trade.status = "closed"
+            trade.exit_reason = "invalid"
+            trade.pnl_usd = 0.0
+            return False
+
+        quantity = trade.size_usd / fill
+        trade.entry_price = fill
+        trade.quantity = quantity
+        trade.stop_price = fill - risk_per_unit
+        trade.target_price = fill + reward_per_unit
+        trade.fees_usd = quantity * fill * self._fee
+        trade.status = "open"
+        trade.bars_held = 0
+
+        gap_pct = (fill / trade.signal_price - 1) * 100
+        log.info(
+            "%s filled at %.6f (signal %.6f, gap %+.2f%%, entry fee $%.2f)",
+            symbol, fill, trade.signal_price, gap_pct, trade.fees_usd,
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    def _manage(self, trade: PaperTrade, df: pd.DataFrame) -> bool:
+        """Walk bars after entry; close on stop, target, or time. """
+        max_hold = self._params.risk.max_holding_bars
+        fill_ts = _aware(trade.opened_at)
+        # Bars strictly after the signal; the first of them is the fill bar,
+        # which is also eligible to stop us out on the same bar.
+        after = df[df["ts"] > fill_ts]
+        if after.empty:
+            return False
+
+        bars_held = 0
+        for _, bar in after.iterrows():
+            bars_held += 1
+            exit_price: float | None = None
+            reason = ""
+            if float(bar["low"]) <= trade.stop_price:
+                exit_price, reason = trade.stop_price, "stop"
+            elif float(bar["high"]) >= trade.target_price:
+                exit_price, reason = trade.target_price, "target"
+            elif bars_held >= max_hold:
+                exit_price, reason = float(bar["close"]), "time"
+
+            if exit_price is not None:
+                self._close(trade, exit_price, bar["ts"], reason, bars_held)
+                return True
+
+        trade.bars_held = bars_held
+        return False
+
+    # ------------------------------------------------------------------
     def _close(
+        self,
         trade: PaperTrade,
         exit_price: float,
         ts: datetime,
         reason: str,
         bars_held: int,
     ) -> None:
+        """Realize a position net of exit slippage and both-side fees."""
+        fill = exit_price * (1 - self._slip)
+        exit_fee = trade.quantity * fill * self._fee
+        gross = (fill - trade.entry_price) * trade.quantity
+
         trade.status = "closed"
         trade.closed_at = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-        trade.exit_price = exit_price
+        trade.exit_price = fill
         trade.exit_reason = reason
         trade.bars_held = bars_held
-        trade.pnl_usd = (exit_price - trade.entry_price) * trade.quantity
+        trade.fees_usd = (trade.fees_usd or 0.0) + exit_fee
+        trade.pnl_usd = gross - trade.fees_usd
 
     # ------------------------------------------------------------------
     def ledger_stats(self, session: Session) -> dict[str, float]:
@@ -168,11 +251,19 @@ class PaperTrader:
         stats: dict[str, float] = {
             "closed": float(len(rows)),
             "open": float(len(self.open_positions(session))),
+            "pending": float(len(self.pending_positions(session))),
             "total_pnl_usd": 0.0,
+            "total_fees_usd": 0.0,
             "win_rate": 0.0,
         }
         if rows:
             wins = [t for t in rows if (t.pnl_usd or 0) > 0]
             stats["total_pnl_usd"] = sum(t.pnl_usd or 0 for t in rows)
+            stats["total_fees_usd"] = sum(t.fees_usd or 0 for t in rows)
             stats["win_rate"] = len(wins) / len(rows)
         return stats
+
+
+def _aware(dt: datetime) -> datetime:
+    """SQLite drops tzinfo; restore UTC so comparisons are safe."""
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)

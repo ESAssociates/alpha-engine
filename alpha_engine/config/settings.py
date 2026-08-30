@@ -217,6 +217,7 @@ class SignalParams(BaseModel):
     watchlist_enabled: bool = True
     watchlist_top_n: int = Field(default=5, ge=1)
     watchlist_min_composite: float = Field(default=70.0, ge=0, le=100)
+    watchlist_near_miss_margin: float = Field(default=15.0, ge=0, le=100)
 
     @field_validator("min_composite", "regime_confidence_mult")
     @classmethod

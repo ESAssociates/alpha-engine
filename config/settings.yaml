@@ -157,14 +157,20 @@ signals:
     bear: 0.0
   # Communicated expected holding period (bars of the scan timeframe).
   expected_holding_bars: 20
-  # In gated regimes, still publish the top candidates as a WATCHLIST.
-  # These are explicitly not actionable — they exist so the buy list is
-  # ready when conditions change, and so we can later measure whether the
-  # regime gate helped or cost us.
+  # WATCHLIST — near-misses, published in EVERY regime.
+  #
+  # Silence is ambiguous: "nothing qualified" and "the system did not run"
+  # look identical in an empty inbox. The watchlist removes that ambiguity
+  # by always showing what came closest and by how much, whether the block
+  # was the regime gate or simply the score threshold.
   watchlist_enabled: true
   watchlist_top_n: 5
-  # Watchlist candidates must still clear this composite score.
+  # Absolute floor — never publish genuinely weak candidates.
   watchlist_min_composite: 70
+  # A candidate is a "near miss" if it is within this many composite
+  # points of the active threshold. In a BEAR regime (threshold > 100)
+  # the floor above governs instead, since nothing can be near-miss.
+  watchlist_near_miss_margin: 15
 
 liquidity_gate:
   # Two DIFFERENT liquidity questions, answered with different data:

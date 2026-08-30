@@ -58,7 +58,9 @@ class LedgerPerformance(BaseModel):
 
     generated_at: datetime
     n_open: int = 0
+    n_pending: int = 0
     n_closed: int = 0
+    total_fees_usd: float = 0.0
     starting_capital: float = 0.0
     total_pnl_usd: float = 0.0
     return_pct: float = 0.0
@@ -127,11 +129,16 @@ def compute_performance(
         [t for t in all_trades if t.status == "closed"],
         key=lambda t: _aware(t.closed_at) or _aware(t.opened_at),
     )
+    # Pending trades are committed decisions awaiting their next-open
+    # fill; showing them as "open" would misstate exposure, hiding them
+    # entirely would lose them from the report.
     open_now = [t for t in all_trades if t.status == "open"]
+    pending = [t for t in all_trades if t.status == "pending"]
 
     perf = LedgerPerformance(
         generated_at=datetime.now(timezone.utc),
         n_open=len(open_now),
+        n_pending=len(pending),
         n_closed=len(closed),
         starting_capital=starting_capital,
         open_trades=[_row(t, symbols.get(t.asset_id, "?")) for t in open_now],
@@ -157,6 +164,7 @@ def compute_performance(
     perf.avg_bars_held = sum(t.bars_held for t in closed) / len(closed)
     perf.best_trade_usd = max(pnls)
     perf.worst_trade_usd = min(pnls)
+    perf.total_fees_usd = sum(t.fees_usd or 0.0 for t in closed)
 
     reasons: dict[str, int] = defaultdict(int)
     for t in closed:
