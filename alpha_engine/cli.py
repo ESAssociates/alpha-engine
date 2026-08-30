@@ -491,7 +491,8 @@ def cmd_validate(
 
         typer.echo(f"\n{'-' * 62}\nOUT-OF-SAMPLE WEIGHTING COMPARISON")
         typer.echo("Fixed hypotheses, evaluated only on unseen folds.")
-        typer.echo("Regime gate DISABLED here so the weighting is the only variable.\n")
+        typer.echo("Regime gate DISABLED here so the weighting is the only variable.")
+        typer.echo("random_* arms select assets at RANDOM — the sharpest control.\n")
         study = run_weighting_study(panel, params, horizon=diag.horizon)
         if not study.n_folds:
             typer.echo(f"  {study.verdict}")

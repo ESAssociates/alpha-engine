@@ -159,15 +159,37 @@ def reweight_panel(panel: ScorePanel, weights: dict[str, float]) -> pd.DataFrame
     return composite.where(panel.composite.notna())
 
 
-def _panel_with_weights(panel: ScorePanel, weights: dict[str, float]) -> ScorePanel:
-    """Clone the panel with a recomputed composite and ranks."""
-    composite = reweight_panel(panel, weights)
+def random_score_panel(panel: ScorePanel, seed: int) -> pd.DataFrame:
+    """Scores drawn at random, on exactly the same opportunity set.
+
+    This is the sharpest control available. Momentum-only had zero
+    measured IC but is still a structured factor. Uniform random numbers
+    carry no information by construction, so if random selection earns
+    the same expectancy as the model, the ranking contributes nothing
+    and whatever edge exists lives entirely in the trade structure
+    (stop distance, reward-to-risk, exits).
+    """
+    rng = np.random.default_rng(seed)
+    values = rng.uniform(0.0, 100.0, size=panel.composite.shape)
+    frame = pd.DataFrame(
+        values, index=panel.composite.index, columns=panel.composite.columns
+    )
+    return frame.where(panel.composite.notna())
+
+
+def _panel_with_scores(panel: ScorePanel, composite: pd.DataFrame) -> ScorePanel:
+    """Clone the panel around an arbitrary composite."""
     return panel.model_copy(
         update={
             "composite": composite,
             "rank": composite.rank(axis=1, ascending=False, method="min"),
         }
     )
+
+
+def _panel_with_weights(panel: ScorePanel, weights: dict[str, float]) -> ScorePanel:
+    """Clone the panel with a recomputed composite and ranks."""
+    return _panel_with_scores(panel, reweight_panel(panel, weights))
 
 
 def candidate_weightings(params: Parameters) -> dict[str, tuple[str, dict[str, float]]]:
@@ -194,6 +216,7 @@ def run_weighting_study(
     horizon: int = 20,
     min_folds: int = 4,
     disable_gate: bool = True,
+    n_random_controls: int = 3,
 ) -> WeightingStudy:
     """Compare weightings on out-of-sample folds only.
 
@@ -229,8 +252,23 @@ def run_weighting_study(
 
     fwd = forward_returns(panel.close, horizon)
 
-    for name, (description, weights) in candidate_weightings(params).items():
-        variant = _panel_with_weights(panel, weights)
+    arms: list[tuple[str, str, dict[str, float], ScorePanel]] = [
+        (name, description, weights, _panel_with_weights(panel, weights))
+        for name, (description, weights) in candidate_weightings(params).items()
+    ]
+    # Several random seeds, so the control's spread is visible rather than
+    # a single draw that could flatter or damn by luck.
+    arms.extend(
+        (
+            f"random_{i + 1}",
+            "CONTROL: scores drawn at random — no information at all",
+            {},
+            _panel_with_scores(panel, random_score_panel(panel, seed=1000 + i)),
+        )
+        for i in range(n_random_controls)
+    )
+
+    for name, description, weights, variant in arms:
         result = WeightingResult(name=name, description=description, weights=weights)
 
         r_total = 0.0
@@ -278,22 +316,45 @@ def run_weighting_study(
 
 
 def _verdict(study: WeightingStudy) -> str:
-    """State what the folds support — and refuse to overclaim."""
-    by_name = {r.name: r for r in study.results}
-    control = by_name.get("momentum")
-    ranked = sorted(study.results, key=lambda r: r.expectancy_r, reverse=True)
-    if not ranked:
+    """State what the folds support — and refuse to overclaim.
+
+    The random controls are checked FIRST. If selecting assets at random
+    earns what the model earns, the ranking is not contributing and no
+    weighting question is worth answering.
+    """
+    randoms = [r for r in study.results if r.name.startswith("random_")]
+    real = [r for r in study.results if not r.name.startswith("random_")]
+    if not real:
         return "no results"
 
+    ranked = sorted(real, key=lambda r: r.expectancy_r, reverse=True)
     best = ranked[0]
     if best.n_trades < 30:
-        # No tradeable evidence — but the RANKING evidence is still valid
-        # and must not be discarded. Falling silent here once hid a
-        # replicated out-of-sample IC result behind "no trades".
         return _ic_only_verdict(study, best.n_trades)
 
-    # The control exists to expose noise. If a zero-IC factor keeps up
-    # with the winner, the ranking is not measuring skill.
+    # --- the sharpest test: does selection beat chance? ---------------
+    usable_randoms = [r for r in randoms if r.n_trades >= 30]
+    if usable_randoms:
+        rand_exp = [r.expectancy_r for r in usable_randoms]
+        rand_mean = float(np.mean(rand_exp))
+        rand_best = max(rand_exp)
+        if best.expectancy_r <= rand_best:
+            return (
+                f"RANDOM SELECTION MATCHES THE MODEL. Best weighting "
+                f"({best.name}) earns {best.expectancy_r:+.2f}R; random scores "
+                f"earn {rand_mean:+.2f}R on average and up to {rand_best:+.2f}R. "
+                f"The ranking is not contributing — whatever expectancy exists "
+                f"comes from the trade structure (stop distance, reward-to-risk, "
+                f"exits), not from choosing assets"
+            )
+        if best.expectancy_r - rand_mean < 0.05:
+            return (
+                f"{best.name} ({best.expectancy_r:+.2f}R) is within 0.05R of "
+                f"random selection ({rand_mean:+.2f}R); selection adds nothing "
+                f"measurable on this sample"
+            )
+
+    control = next((r for r in real if r.name == "momentum"), None)
     if control is not None and control.n_trades >= 30:
         margin = best.expectancy_r - control.expectancy_r
         if margin < 0.05:
@@ -309,11 +370,17 @@ def _verdict(study: WeightingStudy) -> str:
             f"positive in only {best.folds_positive}/{len(best.folds)} folds; "
             f"not consistent enough to act on"
         )
+    margin_note = ""
+    if usable_randoms:
+        margin_note = (
+            f", beating random selection by "
+            f"{best.expectancy_r - float(np.mean([r.expectancy_r for r in usable_randoms])):+.2f}R"
+        )
     return (
         f"{best.name} leads out of sample ({best.expectancy_r:+.2f}R across "
         f"{best.n_trades} trades, positive in {best.folds_positive}/"
-        f"{len(best.folds)} folds) — worth a further out-of-sample period "
-        f"before changing production weights"
+        f"{len(best.folds)} folds{margin_note}) — worth a further out-of-sample "
+        f"period before changing production weights"
     )
 
 

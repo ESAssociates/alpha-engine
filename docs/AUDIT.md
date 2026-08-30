@@ -170,6 +170,95 @@ follow it.** The paper ledger should continue running — it costs nothing and
 accumulates the live record — but the model requires rebuilding on evidence,
 not reweighting.
 
+### Third run — beta residuals: the composite is largely an artefact
+
+With multiplicative exposure genuinely stripped (trailing 120-bar per-asset
+beta against BTC, `residual = fwd_i - beta_i x fwd_market`):
+
+| Series | Raw IC | Residual IC | Retention |
+|--------|--------|-------------|-----------|
+| composite | +0.018 | +0.005 | **25%** |
+| volatility | +0.110 | +0.093 | **85%** |
+
+Retention below the 0.35 threshold marks a factor as a beta artefact. The
+**composite fails; volatility survives**. Whatever the five-factor blend adds
+on top of volatility is mostly market exposure dressed as selection.
+
+### Fourth run — the gate is inverted, and a better candidate exists
+
+`regime_candidates.py` scored five definitions on the only property that
+matters — do the periods labelled bull actually precede better returns?
+
+| Candidate | Separation (bull − bear, h=20) |
+|-----------|-------------------------------|
+| price_vs_50 | **+3.15%** |
+| always_bull (control) | n/a — never gates |
+| sma_50_200 (**shipped**) | **−2.57%** |
+
+The shipped 50/200 crossover labelled bull before −2.20% and bear before
++0.37%. It is not a weak filter; it is a filter pointing the wrong way. It
+remains in production unchanged, because reversing a risk control on one
+falling two-year sample would be exactly the overfitting this document warns
+against. It is now documented as a known defect rather than a safeguard.
+
+### A misdiagnosis worth recording
+
+Walk-forward folds returned zero trades. I attributed this to the bear gate
+twice, and the all-bear regime mix in the fold appeared to confirm it. The
+actual cause was mine: `run_composite_backtest` required `min_history_bars`
+(210) *within* each sliced fold, and folds are ~93 bars by construction, so
+every asset was skipped regardless of the gate. The regime evidence I read as
+corroboration was output I had generated myself.
+
+Fixed in `portfolio_backtest.py` — eligibility already lives in the panel as
+NaN scores, so the slice length must not be re-checked. Pinned by
+`test_short_window_still_produces_trades`.
+
+### Fifth run — the finding that undermines the premise
+
+With the gate disabled so weighting was the only variable, four weightings
+were compared out of sample across four walk-forward folds:
+
+| Arm | OOS expectancy | Trades | Folds positive |
+|-----|---------------|--------|----------------|
+| volatility-heavy | +0.13R | ~240 | 3/4 |
+| current (shipped) | +0.18R | ~240 | 3/4 |
+| **momentum (zero-signal control)** | **+0.17R** | 238 | **4/4** |
+
+The control has *no measured IC at all* and matched the best weighting.
+Verdict recorded by the tool: differences are noise; no reweighting is
+justified. Volatility's 14× IC advantage bought nothing in R-multiples.
+
+### The random-selection control
+
+If a factor with zero IC trades as well as the model, the natural next
+question is whether *any* selection matters. `weighting_study.py` now runs
+three seeded arms (`random_1..3`) whose scores are uniform random numbers
+drawn over **exactly** the panel's opportunity set — same dates, same eligible
+assets, same gates, same costs — so the only thing removed is information.
+
+`_verdict()` checks these first. If the best real weighting fails to beat the
+best random arm, the tool says so in plain language:
+
+> RANDOM SELECTION MATCHES THE MODEL ... the ranking is not contributing —
+> whatever expectancy exists comes from the trade structure (stop distance,
+> reward-to-risk, exits), not from choosing assets.
+
+Random arms with fewer than 30 trades are excluded from the comparison, so a
+thin control cannot decide the verdict.
+
+This test is designed to embarrass the platform. That is the point: a ~+0.15R
+expectancy from a 1R stop, 2R target and ~43% win rate is what the *risk
+framework* produces, and it would be produced whether or not the scoring
+engine exists. Establishing which of the two earns the money is the most
+valuable thing this codebase can currently tell its owner.
+
+### Standing conclusion (updated)
+
+Unchanged and strengthened: **no capital should follow this model.** The
+ranking machinery has not demonstrated that it beats a coin flip on the same
+opportunity set. The paper ledger continues to run at zero cost.
+
 ---
 
 ## Executive summary (revised)

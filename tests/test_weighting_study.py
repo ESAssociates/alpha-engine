@@ -216,7 +216,7 @@ def test_study_compares_all_candidates(session, params) -> None:
     p.signals.min_composite = {"bull": 40.0, "neutral": 40.0, "bear": 40.0}
     panel = build_score_panel(session, p, min_universe=3)
 
-    study = run_weighting_study(panel, p, horizon=20, min_folds=4)
+    study = run_weighting_study(panel, p, horizon=20, min_folds=4, n_random_controls=0)
     assert study.n_folds >= 4
     assert {r.name for r in study.results} == {
         "current", "volatility", "equal", "momentum"
@@ -288,3 +288,126 @@ def test_ic_fallback_reports_nothing_when_there_is_nothing() -> None:
     study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
     study.results = [_result("current", 0.0, 0, 0, 4)]
     assert "nothing can be concluded" in _verdict(study)
+
+
+# ---------------------------------------------------------------- random control
+
+
+def test_random_panel_has_the_same_opportunity_set(session, params) -> None:
+    """Random scores must compete on identical dates and assets."""
+    from alpha_engine.research.weighting_study import random_score_panel
+
+    seed_panel_universe(session, n_assets=5, n_bars=200)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=3)
+
+    rand = random_score_panel(panel, seed=1)
+    assert rand.notna().equals(panel.composite.notna())
+    values = rand.stack().dropna()
+    assert values.min() >= 0.0
+    assert values.max() <= 100.0
+
+
+def test_random_panels_differ_by_seed(session, params) -> None:
+    from alpha_engine.research.weighting_study import random_score_panel
+
+    seed_panel_universe(session, n_assets=5, n_bars=200)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=3)
+    assert not random_score_panel(panel, 1).equals(random_score_panel(panel, 2))
+
+
+def test_random_panel_is_reproducible(session, params) -> None:
+    from alpha_engine.research.weighting_study import random_score_panel
+
+    seed_panel_universe(session, n_assets=5, n_bars=200)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=3)
+    pd.testing.assert_frame_equal(
+        random_score_panel(panel, 7), random_score_panel(panel, 7)
+    )
+
+
+def test_random_control_carries_no_information(session, params) -> None:
+    """Sanity: random scores must have IC indistinguishable from zero."""
+    from alpha_engine.research.validation import (
+        forward_returns,
+        information_coefficient,
+    )
+    from alpha_engine.research.weighting_study import random_score_panel
+
+    seed_panel_universe(session, n_assets=12, n_bars=300)
+    p = research_params(params)
+    panel = build_score_panel(session, p, min_universe=5)
+
+    rand = random_score_panel(panel, seed=99)
+    ic = information_coefficient(rand, forward_returns(panel.close, 20))
+    assert abs(ic.mean()) < 0.1
+
+
+def test_random_arms_are_included_in_the_study(session, params) -> None:
+    seed_panel_universe(session, n_assets=4, n_bars=260)
+    p = research_params(params)
+    p.signals.min_composite = {"bull": 40.0, "neutral": 40.0, "bear": 40.0}
+    panel = build_score_panel(session, p, min_universe=3)
+
+    study = run_weighting_study(panel, p, horizon=20, min_folds=4, n_random_controls=2)
+    names = {r.name for r in study.results}
+    assert {"random_1", "random_2"} <= names
+
+
+def test_verdict_reports_when_random_matches_the_model() -> None:
+    """The finding that would matter most: selection adds nothing."""
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
+    study.results = [
+        _result("current", 0.15, 200, 3, 4),
+        _result("random_1", 0.16, 200, 3, 4),
+        _result("random_2", 0.14, 200, 2, 4),
+    ]
+    verdict = _verdict(study)
+    assert "RANDOM SELECTION MATCHES THE MODEL" in verdict
+    assert "trade structure" in verdict
+
+
+def test_verdict_flags_a_narrow_margin_over_random() -> None:
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=100, test_bars=40, horizon=20)
+    study.results = [
+        _result("current", 0.18, 200, 3, 4),
+        _result("random_1", 0.16, 200, 3, 4),
+        _result("random_2", 0.15, 200, 3, 4),
+    ]
+    assert "selection adds nothing measurable" in _verdict(study)
+
+
+def test_verdict_credits_a_clear_win_over_random() -> None:
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=5, train_bars=100, test_bars=40, horizon=20)
+    study.results = [
+        _result("volatility", 0.45, 200, 4, 5),
+        _result("momentum", 0.05, 200, 2, 5),
+        _result("random_1", 0.10, 200, 2, 5),
+        _result("random_2", 0.12, 200, 3, 5),
+    ]
+    verdict = _verdict(study)
+    assert "leads out of sample" in verdict
+    assert "beating random selection" in verdict
+
+
+def test_random_arms_with_too_few_trades_are_ignored() -> None:
+    """A control that barely traded must not decide the verdict."""
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=5, train_bars=100, test_bars=40, horizon=20)
+    study.results = [
+        _result("volatility", 0.40, 200, 4, 5),
+        _result("momentum", 0.02, 200, 2, 5),
+        _result("random_1", 0.90, 3, 3, 5),      # 3 trades — meaningless
+    ]
+    verdict = _verdict(study)
+    assert "RANDOM SELECTION MATCHES" not in verdict
+    assert "leads out of sample" in verdict
