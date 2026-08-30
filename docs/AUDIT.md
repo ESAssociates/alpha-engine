@@ -1,0 +1,266 @@
+# Alpha Engine — Independent Audit
+
+**Date:** 2026-08-27
+**Commit audited:** `951a260`
+**Scope:** Full codebase — 4,726 lines of source, 2,399 lines of tests, 167 tests
+**Auditor stance:** Adversarial. The purpose is to find what is wrong, not to
+confirm what is right.
+
+---
+
+## Executive summary
+
+The platform is **well-engineered infrastructure wrapped around an unvalidated
+model.** Those are different claims and must not be conflated.
+
+The data pipeline, integrity gates, cost modelling, and reproducibility
+machinery would survive professional scrutiny. The alpha thesis — that the
+composite score identifies assets with positive forward expectancy — has
+**never been tested**. Not once, on any data.
+
+The most dangerous property of the system today is that it *looks* rigorous.
+Clean trade cards, precise percentile scores, stated reasoning, and audit
+trails all signal validation that has not occurred. A user could reasonably
+mistake presentation quality for evidence.
+
+**Verdict: safe to run, not yet safe to trust.**
+
+---
+
+## Severity definitions
+
+| Level | Meaning |
+|-------|---------|
+| **Critical** | Produces materially misleading output, or invalidates conclusions drawn from the system |
+| **High** | Structural weakness that will distort results as the system is used |
+| **Medium** | Real limitation with bounded impact, or a gap versus stated requirements |
+| **Low** | Housekeeping, robustness, or future-proofing |
+
+---
+
+## Critical findings
+
+### C-1. The scoring model has never been backtested
+
+**Evidence:** `grep -rn "composite" alpha_engine/backtesting/` returns nothing.
+The `Backtester` accepts any `Strategy`, but the only implementation is
+`MovingAverageCrossStrategy`. No code path connects `ScoringEngine` output to
+historical simulation.
+
+**Why this matters:** Every signal the system emits is a hypothesis presented
+with the confidence of a conclusion. There is no evidence that composite 85
+outperforms composite 65, that the ranking has any forward information, or
+that the strategy would have made money in any historical period.
+
+**Against the brief:** The founding requirement states *"Every feature must be
+backtestable"* and *"Never recommend anything without evidence."* The feature
+*is* backtestable; it simply has not been backtested. This is the single
+largest gap between the system as specified and the system as built.
+
+**Remediation:** Implement `CompositeScoreStrategy` conforming to the existing
+`Strategy` interface, reconstruct the universe point-in-time (see H-3), and run
+walk-forward validation using the existing `walkforward_windows` splitter.
+
+---
+
+### C-2. Factor independence is assumed, not established
+
+**Evidence:** All five factors in `price_factors.py` derive from the same
+OHLCV series. `TrendFactor` compares price to three SMAs; `MomentumFactor`
+computes multi-horizon return divided by realized volatility. Both are
+monotone transformations of recent price direction and will correlate
+strongly — a plausible range is 0.7–0.9, though this has not been measured.
+Combined weight: **0.50**.
+
+**Why this matters:** The composite is presented as a five-dimensional
+multi-factor model. In effective terms it is closer to two or three
+dimensions, with price direction carrying roughly half the weight. A user
+reading "trend 91, momentum 95" may believe two independent sources of
+evidence agree, when they may be one source counted twice.
+
+**Against the brief:** *"Every factor should produce an independent score."*
+
+**Remediation:** Compute the empirical correlation matrix across the scored
+universe from `ScoreSnapshot` history. Where |ρ| > 0.7, either orthogonalize
+(residualize momentum on trend) or collapse into a single factor with
+combined weight.
+
+---
+
+### C-3. Notification state is committed before delivery is confirmed
+
+**Evidence:** `notifications/policy.py::should_send_watchlist` calls
+`session.commit()` on the fingerprint and digest date *before* returning, and
+the caller in `pipeline.py` only afterwards attempts `send_many`.
+
+**Why this matters:** If Telegram is unreachable, the state records the
+message as delivered. The watchlist is then suppressed as "unchanged" until
+the next calendar day, silently swallowing the content. This defect was
+introduced in commit `951a260` — by the change intended to make silence
+unambiguous.
+
+**Remediation:** Split the decision from the commit. Return the decision and
+the new state, and persist only after `send_many` reports success.
+
+---
+
+## High findings
+
+### H-1. Composite weights are unvalidated priors
+
+`scoring.weights` (0.25 / 0.25 / 0.15 / 0.15 / 0.20) were chosen by judgment
+during construction. No sensitivity analysis, no optimization, no
+out-of-sample check. They are documented as configurable, which is correct,
+but a reader may reasonably assume they were derived rather than assumed.
+
+### H-2. The volatility factor's direction is an untested assumption
+
+`VolatilityFactor.higher_is_better = False` — calmer assets score higher. The
+justification (better risk-adjusted entry) is defensible but unverified. In
+crypto, low realized volatility frequently indicates a declining or abandoned
+asset rather than a stable one.
+
+**Observed consequence:** On 2026-08-26 the top-ranked "crypto opportunity"
+was **PAXG (tokenized gold)** at maximum position size, ranking first largely
+on a volatility score of 91–93. The system produced a flight-to-safety
+allocation that nothing in its design intended. That may be a happy accident;
+it is not a designed behaviour, and undesigned behaviour in a risk system is
+a defect regardless of its sign.
+
+### H-3. Survivorship bias is latent in the scoring path
+
+`ScoringEngine.scan` iterates `get_active_assets(session)` — only assets
+currently in the universe. Delisted assets retain history (correct), but any
+backtest built on this path would see only today's survivors. Executing C-1
+without first fixing this would produce inflated and untrustworthy results.
+
+### H-4. The regime gate is unvalidated and maximally consequential
+
+`classify_regime` gates 100% of signal output. During the BEAR period it
+blocked every candidate. There is no evidence it improves expectancy. It may
+be preventing losses or forfeiting gains; the system cannot currently tell.
+
+The watchlist (added 2026-08-26, extended 2026-08-27) begins generating the
+counterfactual record needed to answer this, which is the right instinct, but
+the answer does not yet exist.
+
+### H-5. Pending signals never expire
+
+`PaperTrader.open_from_signals` creates a `pending` trade filled by the next
+bar. If that bar never arrives — delisting, ingestion gap, exchange outage —
+the trade remains pending indefinitely, permanently reserving portfolio
+exposure and blocking future signals on that symbol via the dedupe rule.
+
+No maximum pending age is configured or enforced.
+
+### H-6. Invalid fills are recorded as zero-PnL closed trades
+
+`_try_fill` closes a trade with `exit_reason="invalid"` and `pnl_usd=0.0` when
+geometry is broken. `compute_performance` counts any `pnl <= 0` as a loss,
+so an administrative rejection is scored as a losing trade, depressing win
+rate and expectancy with a non-event.
+
+---
+
+## Medium findings
+
+| ID | Finding |
+|----|---------|
+| M-1 | **Single venue.** All price and volume data comes from one exchange (Kraken in cloud runs). Venue volume ≠ global volume; this already caused one production defect (ADV floor rejecting TRX). |
+| M-2 | **Five specified modules absent.** `onchain`, `sentiment`, `macro`, `portfolio`, `execution` do not exist. No funding rates, open interest, TVL, developer activity, or sentiment — all named in the founding brief. The "multi-factor" model is entirely price and volume derived. |
+| M-3 | **No correlation or concentration control.** `max_concurrent_positions: 5` with `max_total_exposure_fraction: 0.80`. Five simultaneous high-beta altcoin longs is functionally one leveraged bet on Bitcoin. Position-level risk is controlled; portfolio-level risk is not. |
+| M-4 | **Long-only.** In BEAR regimes the system is structurally idle. No short capability, and adding it is non-trivial: sizing, stops, funding costs, and squeeze risk all differ. |
+| M-5 | **Walk-forward splitter unused.** `walkforward_windows` is implemented and tested but called from no production path. |
+| M-6 | **4h timeframe ingested but never scored.** `market_data.timeframes` includes `4h`; `scoring.timeframe` is `1d`. Storage and API budget are spent on data nothing consumes. |
+| M-7 | **Scheduler unreliability is unhandled.** GitHub cron drops runs silently. Observed cadence on 2026-08-26: 02:43, 09:08, 11:27, 15:38, 19:59 IST against a requested 4-hour interval. The heartbeat line mitigates detection but nothing retries. |
+| M-8 | **`ScoreSnapshot` history is written but never read.** The feedback loop it exists to serve has not been built. |
+
+---
+
+## Low findings
+
+| ID | Finding |
+|----|---------|
+| L-1 | `format_watchlist_note` in `telegram.py` is defined and never called — dead code. |
+| L-2 | No `mypy` in CI despite `strict = true` configured in `pyproject.toml`. |
+| L-3 | Migration `_SQL_TYPES` mapping is SQLite-oriented; Postgres column types are passed through unvalidated. |
+| L-4 | `Asset.listing_age_days` from CoinGecko is always `None`; the field in `CoinListing` exists but is never populated. Dead schema. |
+| L-5 | No index on `paper_trades.opened_at`; ledger queries scan the table. Irrelevant at current scale. |
+
+---
+
+## What is genuinely strong
+
+An audit that lists only faults is not an audit. The following are above
+retail standard and, in places, above professional standard:
+
+**Structural no-lookahead prevention.** The backtester fills at next-bar open
+by construction, and `test_no_lookahead_invariance` proves every factor
+returns identical values when future bars are appended. This is a property
+test, not a spot check.
+
+**Behavioural data screening.** The peg screen classifies by what an asset
+*does* — realized volatility plus distance from its own median — rather than
+by symbol lists. It caught EURC (a euro-pegged token) with no euro-specific
+logic, and would catch stablecoins that do not yet exist.
+
+**One cost model.** As of `951a260`, paper trading and backtesting read the
+same fee and slippage parameters. Comparability is enforced by construction
+rather than by convention.
+
+**Explainability.** Every exclusion states its evidence
+(`"USDG excluded — pegged: annualized vol 0.5% < 15% and 100% of bars within
+2% of median 1.0008"`). Every signal carries its reasoning. A reviewer can
+reconstruct any decision.
+
+**Honest self-reporting.** `LedgerPerformance.sample_is_meaningful` returns
+False below 20 closed trades, and the HTML report renders an explicit warning
+that the sample proves nothing. Systems rarely argue against their own
+results.
+
+**Test discipline.** 167 tests, 2,399 lines, ~0.51 test-to-source ratio, with
+hand-computed expected values for all financial mathematics.
+
+---
+
+## Scorecard
+
+| Dimension | Rating | Note |
+|-----------|--------|------|
+| Data integrity | **Strong** | Multi-layer gates, behavioural screening, full audit trail |
+| Engineering quality | **Strong** | Typed, tested, configured, reproducible |
+| Cost realism | **Strong** | Single cost model, conservative fills, next-open discipline |
+| Explainability | **Strong** | Every decision states its evidence |
+| Operational robustness | **Adequate** | Heartbeat present; scheduler drops unhandled; pending trades never expire |
+| Risk management (position) | **Adequate** | Risk-based sizing, capacity gate, portfolio caps |
+| Risk management (portfolio) | **Weak** | No correlation or concentration control |
+| Factor design | **Weak** | Correlated inputs presented as independent |
+| **Model validation** | **Absent** | No backtest, no walk-forward, no evidence of edge |
+
+---
+
+## Remediation plan, in priority order
+
+1. **C-3** — Commit notification state only after successful delivery. *(~30 min)*
+2. **H-5, H-6** — Expire stale pending signals; exclude administrative rejections from performance statistics. *(~1 hour)*
+3. **H-3** — Point-in-time universe reconstruction for backtesting. *(~half day)*
+4. **C-1** — `CompositeScoreStrategy` + walk-forward validation of the scoring model. *(~1 day)*
+5. **C-2** — Empirical factor correlation study; orthogonalize or reweight. *(~half day)*
+6. **H-4** — Evaluate the regime gate against watchlist counterfactuals. *(requires accumulated data)*
+7. **H-1, H-2** — Re-estimate weights and re-examine volatility direction from evidence produced by steps 4–6.
+
+Steps 1–2 correct active misstatement. Steps 3–5 establish whether the model
+has an edge at all. Steps 6–7 should not be attempted before steps 3–5, since
+tuning parameters against an unvalidated model is how overfitting begins.
+
+---
+
+## Statement of limitations
+
+This audit examines code, configuration, and design. It does not constitute
+validation of the strategy, and nothing in this document should be read as
+evidence that the system is profitable. Paper-trading results to date
+(3 closed trades) are far below any threshold of statistical meaning.
+
+This is research infrastructure. It is not financial advice, and no output it
+produces is a recommendation to buy or sell any asset.
