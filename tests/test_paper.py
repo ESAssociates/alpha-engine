@@ -300,3 +300,158 @@ def test_expired_trades_excluded_from_ledger_stats(session, params) -> None:
     stats = trader.ledger_stats(session)
     assert stats["closed"] == 0        # not counted as a trade
     assert stats["win_rate"] == 0.0
+
+
+# ---------------------------------------------------------------- marking
+
+
+def _opened_trade(session, trader, params, entry: float = 100.0, qty: float = 10.0):
+    """An open position with a known entry, for mark-to-market tests."""
+    from alpha_engine.database.models import PaperTrade
+    from alpha_engine.database.repository import upsert_asset
+
+    asset = upsert_asset(session, symbol="MRK", name="MRK")
+    session.flush()
+    trade = PaperTrade(
+        asset_id=asset.id, status="open",
+        signal_price=entry, entry_price=entry, quantity=qty,
+        stop_price=entry * 0.95, target_price=entry * 1.10,
+        size_usd=entry * qty, opened_at=T0, bars_held=1,
+        regime_at_entry="neutral", composite_at_entry=80.0, confidence=0.6,
+    )
+    session.add(trade)
+    session.commit()
+    return asset, trade
+
+
+def test_open_positions_are_marked_to_the_latest_close(session, params) -> None:
+    """The bias this fixes: winners close, losers stay open.
+
+    A realized-only headline reports the wins early and the losses never,
+    and it looks better the longer a loser is held.
+    """
+    trader = PaperTrader(params)
+    asset, _trade = _opened_trade(session, trader, params)
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+               low=89.0, close=90.0, volume=1e6)
+        for i in range(1, 4)
+    ])
+    session.commit()
+
+    stats = trader.ledger_stats(session)
+    # 10 units bought at 100, marked at 90 => -100 gross, minus exit fee.
+    assert stats["marked_positions"] == 1.0
+    assert stats["unrealized_pnl_usd"] < -100.0
+    assert stats["unrealized_pnl_usd"] > -102.0
+
+
+def test_marking_charges_the_exit_fee(session, params) -> None:
+    """A position closed at the mark would pay that fee to get out.
+
+    Excluding it makes every open position look marginally better than
+    it could actually be realized for.
+    """
+    trader = PaperTrader(params)
+    asset, _ = _opened_trade(session, trader, params, entry=100.0, qty=10.0)
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+               low=99.0, close=100.0, volume=1e6)
+        for i in range(1, 4)
+    ])
+    session.commit()
+
+    stats = trader.ledger_stats(session)
+    # Flat mark: gross PnL is exactly zero, so what remains IS the fee.
+    fee = 10.0 * 100.0 * params.backtest.fee_bps_per_side / 10_000.0
+    assert stats["unrealized_pnl_usd"] == pytest.approx(-fee)
+
+
+def test_net_pnl_combines_realized_and_unrealized(session, params) -> None:
+    trader = PaperTrader(params)
+    asset, _trade = _opened_trade(session, trader, params)
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0 + timedelta(days=i), open=100.0, high=112.0,
+               low=99.0, close=110.0, volume=1e6)
+        for i in range(1, 4)
+    ])
+    session.commit()
+
+    stats = trader.ledger_stats(session)
+    assert stats["net_pnl_usd"] == pytest.approx(
+        stats["total_pnl_usd"] + stats["unrealized_pnl_usd"]
+    )
+    assert stats["unrealized_pnl_usd"] > 0
+
+
+def test_unpriced_positions_are_skipped_not_valued_at_zero(session, params) -> None:
+    """A symbol with no bars must not be silently marked flat."""
+    trader = PaperTrader(params)
+    _opened_trade(session, trader, params)          # no bars written
+    stats = trader.ledger_stats(session)
+    assert stats["open"] == 1.0
+    assert stats["marked_positions"] == 0.0
+    assert stats["unrealized_pnl_usd"] == 0.0
+
+
+def test_zero_cost_trades_are_counted_not_hidden(session, params) -> None:
+    """Trades predating the fee fix are GROSS and must be surfaced."""
+    from alpha_engine.database.models import PaperTrade
+    from alpha_engine.database.repository import upsert_asset
+
+    asset = upsert_asset(session, symbol="OLD", name="OLD")
+    session.flush()
+    session.add(PaperTrade(
+        asset_id=asset.id, status="closed",
+        signal_price=100.0, entry_price=100.0, quantity=1.0,
+        stop_price=95.0, target_price=110.0, size_usd=100.0,
+        opened_at=T0, closed_at=T0 + timedelta(days=2),
+        pnl_usd=10.0, fees_usd=0.0, exit_reason="target", bars_held=2,
+        regime_at_entry="neutral", composite_at_entry=80.0, confidence=0.6,
+    ))
+    session.commit()
+
+    stats = PaperTrader(params).ledger_stats(session)
+    assert stats["zero_cost_trades"] == 1.0
+
+
+def test_cycle_message_shows_marks_and_the_small_sample_caveat() -> None:
+    from alpha_engine.notifications.telegram import format_cycle_summary
+    from alpha_engine.scoring.schemas import Regime, RegimeState
+
+    regime = RegimeState(
+        regime=Regime.NEUTRAL, close=100.0, sma_fast=99.0, sma_slow=98.0, as_of=T0
+    )
+    msg = format_cycle_summary(
+        regime=regime, n_scored=100, n_signals=0, n_opened=0, n_closed=0,
+        ledger={
+            "open": 4.0, "pending": 1.0, "closed": 3.0, "win_rate": 1.0,
+            "total_pnl_usd": 594.89, "total_fees_usd": 0.0,
+            "unrealized_pnl_usd": -120.0, "marked_positions": 4.0,
+            "zero_cost_trades": 3.0,
+        },
+        n_watchlist=4,
+    )
+    assert "realized $594.89" in msg
+    assert "not yet meaningful" in msg
+    assert "unrealized: $-120.00" in msg
+    assert "net $474.89" in msg
+    assert "shown GROSS" in msg
+
+
+def test_cycle_message_omits_marks_when_nothing_is_priced() -> None:
+    from alpha_engine.notifications.telegram import format_cycle_summary
+    from alpha_engine.scoring.schemas import Regime, RegimeState
+
+    regime = RegimeState(
+        regime=Regime.BULL, close=100.0, sma_fast=99.0, sma_slow=98.0, as_of=T0
+    )
+    msg = format_cycle_summary(
+        regime=regime, n_scored=10, n_signals=0, n_opened=0, n_closed=0,
+        ledger={"open": 0.0, "closed": 40.0, "win_rate": 0.5,
+                "total_pnl_usd": 10.0, "total_fees_usd": 1.0,
+                "unrealized_pnl_usd": 0.0, "marked_positions": 0.0},
+        n_watchlist=0,
+    )
+    assert "unrealized" not in msg
+    assert "not yet meaningful" not in msg

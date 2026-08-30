@@ -83,6 +83,29 @@ def format_cycle_summary(
     pending = ledger.get("pending", 0)
     pending_txt = f", {pending:.0f} pending fill" if pending else ""
     fees = ledger.get("total_fees_usd", 0)
+    realized = ledger.get("total_pnl_usd", 0)
+    unrealized = ledger.get("unrealized_pnl_usd", 0)
+    marked = ledger.get("marked_positions", 0)
+    closed = ledger.get("closed", 0)
+
+    # Open positions are shown alongside realized profit, never folded
+    # into it. Winners close at their target and losers stay open, so a
+    # realized-only headline reports the wins early and the losses never.
+    mark_txt = (
+        f"\nunrealized: ${unrealized:,.2f} on {marked:.0f} marked | "
+        f"net ${realized + unrealized:,.2f}"
+        if marked
+        else ""
+    )
+    # Three trades is not a track record. Saying so in the message is
+    # cheaper than letting a 100% win rate look like evidence.
+    caveat = f"  [{closed:.0f} trades — not yet meaningful]" if closed < 30 else ""
+    stale = ""
+    if ledger.get("zero_cost_trades", 0):
+        stale = (
+            f"\nwarning: {ledger['zero_cost_trades']:.0f} closed trade(s) carry "
+            f"no costs — recorded before the fee fix, so shown GROSS"
+        )
     return "\n".join(
         [
             "Alpha Engine cycle complete",
@@ -91,10 +114,10 @@ def format_cycle_summary(
             f"scored: {n_scored} assets | signals: {n_signals}{watch} | "
             f"paper opened: {n_opened} | closed: {n_closed}",
             f"ledger: {ledger.get('open', 0):.0f} open{pending_txt}, "
-            f"{ledger.get('closed', 0):.0f} closed, "
+            f"{closed:.0f} closed, "
             f"win rate {ledger.get('win_rate', 0):.0%}, "
-            f"pnl ${ledger.get('total_pnl_usd', 0):,.2f} "
-            f"(after ${fees:,.2f} costs)",
+            f"realized ${realized:,.2f} "
+            f"(after ${fees:,.2f} costs){caveat}{mark_txt}{stale}",
         ]
     )
 

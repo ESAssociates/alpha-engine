@@ -300,27 +300,89 @@ class PaperTrader:
 
     # ------------------------------------------------------------------
     def ledger_stats(self, session: Session) -> dict[str, float]:
-        """Aggregate performance of all closed paper trades."""
+        """Aggregate ledger performance — realized AND unrealized.
+
+        Reporting realized profit alone is structurally flattering, and
+        the bias is not small. Winners leave the book when they touch
+        their target; losers sit open drifting toward their stop. A
+        headline that counts only closed trades therefore reports the
+        winners early and the losers never, and it looks better the
+        longer the losers are held.
+
+        Open positions are marked to the latest close so the message can
+        state both numbers. Marks use the last stored bar, so they are as
+        stale as the most recent ingestion — acceptable for a paper
+        ledger, and stated rather than hidden.
+        """
         rows = list(
             session.scalars(select(PaperTrade).where(PaperTrade.status == "closed"))
         )
         # Only "closed" counts as a trading outcome; "expired" and
         # "invalid" are administrative and excluded by that filter.
+        open_rows = self.open_positions(session)
         stats: dict[str, float] = {
             "closed": float(len(rows)),
-            "open": float(len(self.open_positions(session))),
+            "open": float(len(open_rows)),
             "pending": float(len(self.pending_positions(session))),
             "total_pnl_usd": 0.0,
             "total_fees_usd": 0.0,
             "win_rate": 0.0,
+            "unrealized_pnl_usd": 0.0,
+            "marked_positions": 0.0,
+            "zero_cost_trades": 0.0,
         }
         if rows:
             wins = [t for t in rows if (t.pnl_usd or 0) > 0]
             stats["total_pnl_usd"] = sum(t.pnl_usd or 0 for t in rows)
             stats["total_fees_usd"] = sum(t.fees_usd or 0 for t in rows)
             stats["win_rate"] = len(wins) / len(rows)
+            # Trades carrying no cost at all predate the fidelity fix and
+            # are recorded GROSS. Counting them silently would overstate
+            # net performance, so they are surfaced instead.
+            stats["zero_cost_trades"] = float(
+                sum(1 for t in rows if not (t.fees_usd or 0.0))
+            )
+
+        unrealized, marked = self._mark_to_market(session, open_rows)
+        stats["unrealized_pnl_usd"] = unrealized
+        stats["marked_positions"] = float(marked)
+        stats["net_pnl_usd"] = stats["total_pnl_usd"] + unrealized
         return stats
 
+    # ------------------------------------------------------------------
+    def _mark_to_market(
+        self, session: Session, open_rows: list[PaperTrade]
+    ) -> tuple[float, int]:
+        """Value open positions at the latest stored close.
+
+        Returns (unrealized_pnl_usd, positions_marked). A position whose
+        symbol has no bars is skipped rather than valued at zero, and the
+        count is returned so the caller can say how many were priced.
+
+        The exit fee is charged against the mark. A position closed at
+        this price would pay it, so excluding it would make every open
+        position look slightly better than it could be realized for.
+        """
+        if not open_rows:
+            return 0.0, 0
+        tf = self._params.scoring.timeframe
+        total = 0.0
+        marked = 0
+        for trade in open_rows:
+            asset = session.get(Asset, trade.asset_id)
+            if asset is None or not trade.quantity or not trade.entry_price:
+                continue
+            try:
+                df = load_bars(session, asset.symbol, tf)
+            except Exception:
+                continue      # break the whole ledger summary
+            if df.empty:
+                continue
+            mark = float(df["close"].iloc[-1])
+            exit_fee = trade.quantity * mark * self._fee
+            total += (mark - trade.entry_price) * trade.quantity - exit_fee
+            marked += 1
+        return total, marked
 
 def _aware(dt: datetime) -> datetime:
     """SQLite drops tzinfo; restore UTC so comparisons are safe."""
