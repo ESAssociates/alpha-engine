@@ -117,6 +117,7 @@ class PaperTrade(Base):
     __table_args__ = (
         Index("ix_paper_status", "status"),
         Index("ix_paper_asset_status", "asset_id", "status"),
+        Index("ix_paper_opened_at", "opened_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

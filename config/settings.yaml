@@ -192,6 +192,21 @@ liquidity_gate:
   # is a small part of one day's trading even if liquidity halves.
   max_participation_fraction: 0.01
 
+concentration:
+  # Per-trade sizing cannot see that five altcoin longs are one bet on
+  # Bitcoin. This gate measures realized return correlation against
+  # positions already held and refuses duplicates of an existing risk.
+  enabled: true
+  lookback_bars: 60
+  # Reject if the candidate is more correlated than this with ANY single
+  # open position. Crypto majors routinely run 0.7-0.8 against BTC, so
+  # this is a duplicate-detector, not a diversification ideal.
+  max_pairwise_correlation: 0.85
+  # Reject if the AVERAGE correlation across all open positions is above
+  # this — catches a book that is diversified pairwise but concentrated
+  # in aggregate.
+  max_average_correlation: 0.75
+
 data_gate:
   # Series carrying unresolved quality flags must not be scored: a factor
   # computed on corrupt bars looks like evidence, which is worse than a

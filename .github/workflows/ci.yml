@@ -25,5 +25,8 @@ jobs:
       - name: Lint
         run: ruff check alpha_engine tests
 
+      - name: Type check (advisory)
+        run: mypy alpha_engine || true
+
       - name: Test
         run: pytest

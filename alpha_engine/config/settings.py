@@ -237,6 +237,15 @@ class LiquidityGateParams(BaseModel):
     max_participation_fraction: float = Field(gt=0, le=1.0)
 
 
+class ConcentrationParams(BaseModel):
+    """Portfolio-level correlation limits."""
+
+    enabled: bool
+    lookback_bars: int = Field(ge=2)
+    max_pairwise_correlation: float = Field(gt=0, le=1.0)
+    max_average_correlation: float = Field(gt=0, le=1.0)
+
+
 class DataGateParams(BaseModel):
     """Exclusion of series carrying unresolved quality flags."""
 
@@ -272,6 +281,7 @@ class Parameters(BaseModel):
     regime: RegimeParams
     signals: SignalParams
     liquidity_gate: LiquidityGateParams
+    concentration: ConcentrationParams
     data_gate: DataGateParams
     risk: RiskParams
     strategies: dict[str, dict] = Field(default_factory=dict)

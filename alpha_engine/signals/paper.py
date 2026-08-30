@@ -26,6 +26,7 @@ from alpha_engine.backtesting.data import load_bars
 from alpha_engine.config import Parameters, get_parameters
 from alpha_engine.core.logging import get_logger
 from alpha_engine.database.models import Asset, PaperTrade
+from alpha_engine.risk.concentration import check_concentration
 from alpha_engine.risk.sizing import portfolio_capacity
 from alpha_engine.signals.schemas import TradeSignal
 
@@ -97,6 +98,16 @@ class PaperTrader:
             asset = session.scalar(select(Asset).where(Asset.symbol == signal.symbol))
             if asset is None:
                 continue
+
+            # Portfolio-level risk: would this duplicate an existing bet?
+            diversifying, why = self._check_concentration(
+                session, signal.symbol, live_symbols
+            )
+            if not diversifying:
+                log.info("%s: %s — signal skipped", signal.symbol, why)
+                continue
+            if why:
+                log.info("%s: %s", signal.symbol, why)
             trade = PaperTrade(
                 asset_id=asset.id,
                 status="pending",
@@ -121,6 +132,29 @@ class PaperTrader:
         if opened:
             log.info("paper: %d signal(s) queued for next-open fill", len(opened))
         return opened
+
+    # ------------------------------------------------------------------
+    def _check_concentration(
+        self, session: Session, symbol: str, held: set[str]
+    ) -> tuple[bool, str]:
+        """Reject a candidate that merely duplicates an open exposure."""
+        conc = self._params.concentration
+        if not conc.enabled or not held:
+            return True, ""
+
+        tf = self._params.scoring.timeframe
+        try:
+            candidate = load_bars(session, symbol, tf).set_index("ts")["close"]
+        except ValueError:
+            return True, ""
+
+        held_closes: dict[str, pd.Series] = {}
+        for other in held:
+            try:
+                held_closes[other] = load_bars(session, other, tf).set_index("ts")["close"]
+            except ValueError:
+                continue
+        return check_concentration(candidate, held_closes, conc)
 
     # ------------------------------------------------------------------
     def update(self, session: Session, timeframe: str | None = None) -> list[PaperTrade]:

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from alpha_engine.config.settings import (
     BacktestParams,
+    ConcentrationParams,
     DatabaseParams,
     DataGateParams,
     DataQualityParams,
@@ -130,6 +131,12 @@ def params() -> Parameters:
             lookback_bars=30,
             min_adv_usd=5_000_000,
             max_participation_fraction=0.01,
+        ),
+        concentration=ConcentrationParams(
+            enabled=False,          # off by default in tests; enabled per-test
+            lookback_bars=60,
+            max_pairwise_correlation=0.85,
+            max_average_correlation=0.75,
         ),
         data_gate=DataGateParams(enabled=True, lookback_bars=90, max_outlier_bars=2),
         risk=RiskParams(

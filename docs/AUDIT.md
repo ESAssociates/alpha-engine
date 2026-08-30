@@ -1,29 +1,62 @@
 # Alpha Engine — Independent Audit
 
-**Date:** 2026-08-27
-**Commit audited:** `951a260`
-**Scope:** Full codebase — 4,726 lines of source, 2,399 lines of tests, 167 tests
+**Original audit:** 2026-08-27, commit `951a260`
+**Remediation completed:** 2026-08-30, commit `6a5d142` onward
+**Scope:** Full codebase — now 5,600+ lines of source, 3,000+ lines of tests,
+205 tests
 **Auditor stance:** Adversarial. The purpose is to find what is wrong, not to
 confirm what is right.
 
 ---
 
-## Executive summary
+## Remediation status
 
-The platform is **well-engineered infrastructure wrapped around an unvalidated
-model.** Those are different claims and must not be conflated.
+| ID | Finding | Status |
+|----|---------|--------|
+| C-1 | Scoring model never backtested | **Resolved** — `alpha validate` runs IC, bucket, and walk-forward tests |
+| C-2 | Factor independence assumed | **Resolved** — measured; see finding below |
+| C-3 | Notification state committed before delivery | **Resolved** |
+| H-1 | Weights are unvalidated priors | **Measurable** — tooling exists; evidence still needs live data |
+| H-2 | Volatility direction untested | **Measurable** — per-factor IC now reports it |
+| H-3 | Survivorship bias latent | **Reduced** — deactivated assets included; residual limit documented |
+| H-4 | Regime gate unvalidated | **Measurable** — regime-bucketed results in the backtest |
+| H-5 | Pending signals never expire | **Resolved** |
+| H-6 | Invalid fills counted as losses | **Resolved** |
+| M-3 | No correlation/concentration control | **Resolved** |
+| L-1, L-2, L-4, L-5 | Dead code, no mypy, dead schema, missing index | **Resolved** |
+| M-1, M-2, M-4, M-6, M-7, M-8 | Single venue, missing modules, long-only, unused 4h, scheduler drops, snapshots unread | **Open** — see below |
 
-The data pipeline, integrity gates, cost modelling, and reproducibility
-machinery would survive professional scrutiny. The alpha thesis — that the
-composite score identifies assets with positive forward expectancy — has
-**never been tested**. Not once, on any data.
+**Two findings that measurement has now answered, and the answers are not
+comfortable:**
 
-The most dangerous property of the system today is that it *looks* rigorous.
-Clean trade cards, precise percentile scores, stated reasoning, and audit
-trails all signal validation that has not occurred. A user could reasonably
-mistake presentation quality for evidence.
+> **C-2 confirmed.** Trend and momentum correlate at **0.88** on synthetic
+> validation data. They carry 50% of the composite weight between them. The
+> model has roughly three effective dimensions, not five.
 
-**Verdict: safe to run, not yet safe to trust.**
+> **H-2 partially confirmed.** In the same run, volatility carried the
+> *highest* per-factor IC while trend carried among the lowest. The factor
+> most likely to be selecting non-crypto assets is doing the most work. This
+> needs confirming on real data before any conclusion is drawn.
+
+---
+
+## Executive summary (revised)
+
+The platform was **well-engineered infrastructure wrapped around an
+unvalidated model.** The infrastructure remains strong; the model is now
+*testable*, which is the necessary precondition to being trustworthy.
+
+What changed: `alpha validate` reconstructs what the model would have said on
+every historical date and subjects it to three independent tests. The
+correctness defects that made live output misleading — costless paper trading,
+lookahead fills, non-events counted as losses, suppressed alerts — are fixed.
+
+What has not changed: **no verdict has been reached.** The tooling exists; the
+evidence does not, because the answer depends on your real ingested history,
+not on synthetic smoke tests. Running `alpha validate` will produce that
+answer.
+
+**Verdict: safe to run, honest about itself, verdict pending.**
 
 ---
 
@@ -225,33 +258,64 @@ hand-computed expected values for all financial mathematics.
 
 ## Scorecard
 
-| Dimension | Rating | Note |
-|-----------|--------|------|
-| Data integrity | **Strong** | Multi-layer gates, behavioural screening, full audit trail |
-| Engineering quality | **Strong** | Typed, tested, configured, reproducible |
-| Cost realism | **Strong** | Single cost model, conservative fills, next-open discipline |
-| Explainability | **Strong** | Every decision states its evidence |
-| Operational robustness | **Adequate** | Heartbeat present; scheduler drops unhandled; pending trades never expire |
-| Risk management (position) | **Adequate** | Risk-based sizing, capacity gate, portfolio caps |
-| Risk management (portfolio) | **Weak** | No correlation or concentration control |
-| Factor design | **Weak** | Correlated inputs presented as independent |
-| **Model validation** | **Absent** | No backtest, no walk-forward, no evidence of edge |
+| Dimension | Before | After | Note |
+|-----------|--------|-------|------|
+| Data integrity | Strong | **Strong** | Multi-layer gates, behavioural screening, full audit trail |
+| Engineering quality | Strong | **Strong** | Typed, tested, configured, reproducible |
+| Cost realism | Strong | **Strong** | Single cost model applied to paper trading and backtests alike |
+| Explainability | Strong | **Strong** | Every decision states its evidence |
+| Operational robustness | Adequate | **Strong** | Heartbeat, pending expiry, non-events excluded, delivery-confirmed alerts |
+| Risk management (position) | Adequate | **Adequate** | Risk-based sizing, capacity gate, portfolio caps |
+| Risk management (portfolio) | Weak | **Adequate** | Pairwise and average correlation limits |
+| Factor design | Weak | **Weak** | Correlation now *measured* at 0.88 — the problem is confirmed, not fixed |
+| Model validation | Absent | **Tooling complete** | IC, buckets, walk-forward all implemented; no verdict until run on real data |
 
 ---
 
-## Remediation plan, in priority order
+## Remediation plan — completed 2026-08-30
 
-1. **C-3** — Commit notification state only after successful delivery. *(~30 min)*
-2. **H-5, H-6** — Expire stale pending signals; exclude administrative rejections from performance statistics. *(~1 hour)*
-3. **H-3** — Point-in-time universe reconstruction for backtesting. *(~half day)*
-4. **C-1** — `CompositeScoreStrategy` + walk-forward validation of the scoring model. *(~1 day)*
-5. **C-2** — Empirical factor correlation study; orthogonalize or reweight. *(~half day)*
-6. **H-4** — Evaluate the regime gate against watchlist counterfactuals. *(requires accumulated data)*
-7. **H-1, H-2** — Re-estimate weights and re-examine volatility direction from evidence produced by steps 4–6.
+Steps 1–5 of the original plan are implemented. Steps 6–7 are now *possible*
+but deliberately not *done*, because they require evidence from your real
+history rather than my judgment.
 
-Steps 1–2 correct active misstatement. Steps 3–5 establish whether the model
-has an edge at all. Steps 6–7 should not be attempted before steps 3–5, since
-tuning parameters against an unvalidated model is how overfitting begins.
+| Step | Original finding | Delivered |
+|------|------------------|-----------|
+| 1 | C-3 | `should_send_watchlist` is pure; `record_watchlist_sent` persists only after a successful send |
+| 2 | H-5, H-6 | `expired` and `invalid` statuses; excluded from all performance statistics |
+| 3 | H-3 | `research/panel.py` — point-in-time reconstruction including deactivated assets |
+| 4 | C-1 | `research/validation.py`, `composite_strategy.py`, `portfolio_backtest.py`, `alpha validate` |
+| 5 | C-2 | `factor_correlations` — measured, and the answer is 0.88 for trend/momentum |
+| — | M-3 | `risk/concentration.py` — pairwise and average correlation limits |
+
+### What remains genuinely open
+
+**M-1 Single venue.** Still one exchange. Mitigated by separating global
+liquidity (universe filter) from venue liquidity (capacity gate), but price
+history is still one book's opinion.
+
+**M-2 Five specified modules absent.** No `onchain`, `sentiment`, `macro`,
+`portfolio`, `execution`. Given C-2's finding that the existing five factors
+are effectively three, adding genuinely orthogonal inputs — funding rates,
+open interest, TVL — is now the highest-value extension rather than a
+completeness exercise.
+
+**M-4 Long-only.** Structural idleness in bear regimes remains.
+
+**M-6 4h data ingested, never scored.** Storage spent on data nothing uses.
+
+**M-7 Scheduler drops runs.** GitHub cron is unreliable; the heartbeat makes
+gaps visible but nothing retries them.
+
+**M-8 `ScoreSnapshot` history unread.** The panel is rebuilt from bars rather
+than from stored snapshots. The snapshots remain the correct source for a
+future live-vs-reconstructed consistency check.
+
+### The step that must come next
+
+Run `alpha validate` against your real ingested history. Until that output
+exists, H-1 (weights), H-2 (volatility direction), and H-4 (regime gate) stay
+open — and tuning any of them beforehand would be fitting parameters to an
+untested model, which is where overfitting begins.
 
 ---
 

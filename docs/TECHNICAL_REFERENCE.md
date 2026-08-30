@@ -1,6 +1,6 @@
 # Alpha Engine — Complete Technical Reference
 
-**Version:** commit `951a260` · 2026-08-27
+**Version:** 2026-08-30 (post-remediation)
 **Scope:** every module, every formula, every configuration parameter, every
 database column, every command.
 
@@ -10,8 +10,8 @@ database column, every command.
 > in a simulated ledger to measure its own performance.
 >
 > **What it is not.** It is not a trading bot — it places no orders. It is not
-> financial advice. Its ranking model has not yet been validated against
-> historical data (see `AUDIT.md`, finding C-1).
+> financial advice. Its ranking model is now *testable* via `alpha validate`,
+> but no verdict has been reached on your data (see `AUDIT.md`).
 
 ---
 
@@ -30,6 +30,7 @@ database column, every command.
 11. [Risk management](#11-risk-management)
 12. [Paper-trading ledger](#12-paper-trading-ledger)
 13. [Backtesting engine](#13-backtesting-engine)
+13b. [Model validation](#13b-model-validation)
 14. [Performance analytics](#14-performance-analytics)
 15. [Notifications](#15-notifications)
 16. [Reporting](#16-reporting)
@@ -78,7 +79,7 @@ hours on GitHub Actions. State persists in SQLite, cached between runs.
 
 ```
 alpha-engine/
-├── alpha_engine/                  4,726 lines
+├── alpha_engine/                  5,717 lines
 │   ├── cli.py             (334)   Command-line entry points
 │   ├── pipeline.py        (120)   Full-cycle orchestration
 │   ├── config/
@@ -117,7 +118,8 @@ alpha-engine/
 │   │   └── schemas.py      (45)   TradeSignal
 │   ├── risk/
 │   │   ├── sizing.py       (69)   Position sizing, portfolio caps
-│   │   └── liquidity_gate.py (68) Capacity constraints
+│   │   ├── liquidity_gate.py (68) Capacity constraints
+│   │   └── concentration.py (78)  Portfolio correlation limits
 │   ├── backtesting/
 │   │   ├── engine.py      (223)   Event-driven simulator
 │   │   ├── strategy.py    (103)   Strategy ABC + MA-cross baseline
@@ -129,11 +131,16 @@ alpha-engine/
 │   │   ├── telegram.py    (174)   Message formatting and delivery
 │   │   ├── email.py        (78)   SMTP delivery
 │   │   └── policy.py       (87)   When to speak, when to stay quiet
+│   ├── research/
+│   │   ├── panel.py       (210)   Point-in-time score reconstruction
+│   │   ├── validation.py  (250)   IC, buckets, factor correlation
+│   │   ├── composite_strategy.py (75) Production rule as a Strategy
+│   │   └── portfolio_backtest.py (150) Pooled historical simulation
 │   ├── reporting/
-│   │   └── performance.py (206)   Ledger analytics, weekly buckets
+│   │   └── performance.py (210)   Ledger analytics, weekly buckets
 │   └── dashboard/
 │       └── report.py      (244)   Self-contained HTML report
-├── tests/                 2,399 lines · 167 tests
+├── tests/                 2,931 lines · 196 tests
 ├── config/settings.yaml           All tunable parameters
 └── .github/workflows/             ci.yml · scan.yml · weekly-report.yml
 ```
@@ -672,9 +679,21 @@ max_concurrent_positions      = 5
 max_total_exposure_fraction   = 0.80
 ```
 
-Checked before opening any position. Note the gap: there is no correlation or
-concentration control, so five simultaneous altcoin longs may be one bet
-(`AUDIT.md` M-3).
+### 11.4 Concentration control — `risk/concentration.py`
+
+Per-trade sizing cannot see that five altcoin longs are one bet on Bitcoin.
+This gate measures realized log-return correlation between a candidate and
+every open position:
+
+| Rule | Default | Meaning |
+|------|---------|---------|
+| `max_pairwise_correlation` | 0.85 | Reject if too similar to ANY single holding — a duplicate detector, since crypto majors routinely run 0.7-0.8 against BTC |
+| `max_average_correlation` | 0.75 | Reject if the book is diversified pairwise but concentrated in aggregate |
+| `lookback_bars` | 60 | Trailing window |
+
+Unknown correlation (insufficient overlapping history) is reported as unknown
+and allowed — absence of measurement is never treated as evidence of
+independence.
 
 ---
 
@@ -781,6 +800,84 @@ Generates chronological folds where every test window starts exactly where its
 train window ends: no gap, no overlap, no leakage. Defaults: 500 train bars,
 125 test, 125 step. Implemented and tested; **not yet used by any production
 path** (`AUDIT.md` M-5).
+
+---
+
+## 13b. Model validation
+
+`alpha_engine/research/` — added 2026-08-30 to resolve audit findings C-1,
+C-2, and H-3. This is the machinery that decides whether the model has an edge.
+
+### 13b.1 Point-in-time panel — `research/panel.py`
+
+`build_score_panel(session, params)` reconstructs what the model would have
+said on every historical date. Three properties make it honest:
+
+- Factors are already rolling-only, so reading row *t* of a full-history
+  computation gives exactly the value produced on day *t*. Proven by
+  `test_panel_has_no_lookahead`, which truncates the database and asserts the
+  overlapping scores are identical.
+- Cross-sectional percentiles are recomputed per date over only the assets
+  eligible on that date, applying the same gates as live scoring: history
+  depth, listing age, peg screen, data integrity.
+- Deactivated assets are included. Survivorship is **reduced, not
+  eliminated** — assets delisted before ingestion began were never obtainable,
+  and that residual bias flatters results.
+
+The vectorized peg screen returns `(pegged, evaluable)`. Treating "not yet
+evaluable" as "not pegged" let stablecoins into early history; the evaluability
+flag closes that hole.
+
+### 13b.2 Validation battery — `research/validation.py`
+
+| Test | Question | Costs? |
+|------|----------|--------|
+| Information coefficient | Does the ranking carry information at all? | Ignored |
+| Bucket monotonicity | Is the score-to-return ladder ordered? | Ignored |
+| Walk-forward simulation | What would you actually have experienced? | Charged |
+
+**IC** is the per-date Spearman correlation between composite score and
+forward return, averaged across dates. Spearman is computed as Pearson on
+ranks, avoiding a SciPy dependency.
+
+**Verdicts are deliberately conservative.** Below 60 dates the result reads
+"insufficient history to judge". Below |t| = 2 it reads "no detectable
+signal". The docstring states plainly that overlapping forward windows inflate
+t-statistics, so |t| = 2 is a floor rather than proof.
+
+**`factor_correlations`** computes the average cross-sectional correlation
+between factor scores — the direct measurement of audit finding C-2.
+
+### 13b.3 Composite strategy — `research/composite_strategy.py`
+
+The production decision rule expressed as a `Strategy`:
+
+```
+enter when   rank <= top_n
+             AND composite >= min_composite[regime on that date]
+```
+
+Scores and regimes arrive as point-in-time series; the backtest engine then
+applies next-open fills, fees, slippage, and the stop-first rule.
+
+### 13b.4 Pooled backtest — `research/portfolio_backtest.py`
+
+Runs the strategy per asset and pools the trades. Portfolio limits are **not**
+enforced here by design: the pooled result answers "did these entry rules have
+an edge?", not "what would the account curve have looked like?" Conflating
+those hides whether a poor result came from the signal or from the sizing.
+
+Regime attribution uses the **decision** bar, not the fill bar — a fill lands
+one bar after the decision, and the regime can flip in between.
+
+### 13b.5 Command
+
+```
+alpha validate [--horizons 5,20,60] [--walk-forward/--no-walk-forward]
+```
+
+Prints IC by horizon with verdicts, the quintile ladder, per-factor IC, the
+factor correlation matrix with its worst pair, and out-of-sample fold results.
 
 ---
 
@@ -893,6 +990,7 @@ allows scanning yesterday's data.
 | `alpha performance` | Ledger performance including week-by-week |
 | `alpha run-cycle [--skip-ingest]` | The full automated cycle |
 | `alpha report [--out] [--top] [--email]` | Write (and optionally email) the HTML report |
+| `alpha validate [--horizons] [--walk-forward]` | Test whether the composite predicts returns |
 | `alpha status [--limit]` | Recent ingestion runs |
 
 ---
@@ -1033,13 +1131,18 @@ liquidity: `window` 30
 `enabled` true · `lookback_bars` 30 · `min_adv_usd` 250,000 ·
 `max_participation_fraction` 0.01
 
+### concentration
+`enabled` true · `lookback_bars` 60 ·
+`max_pairwise_correlation` 0.85 · `max_average_correlation` 0.75
+
 ### data_gate
 `enabled` true · `lookback_bars` 90 · `max_outlier_bars` 2
 
 ### risk
 `paper_capital_usd` 10,000 · `risk_per_trade_fraction` 0.01 ·
 `max_position_fraction` 0.25 · `max_concurrent_positions` 5 ·
-`max_total_exposure_fraction` 0.80 · `max_holding_bars` 30
+`max_total_exposure_fraction` 0.80 · `max_holding_bars` 30 ·
+`max_pending_hours` 48
 
 ### strategies.ma_cross
 `fast_period` 20 · `slow_period` 50 · `atr_period` 14 ·
@@ -1050,10 +1153,18 @@ liquidity: `window` 30
 ## Closing statement
 
 This document describes the system as built, including where it falls short of
-the system as specified. The five specified modules that do not exist
-(`onchain`, `sentiment`, `macro`, `portfolio`, `execution`), the unvalidated
-scoring model, and the correlated factor set are documented here and detailed
-in `AUDIT.md` rather than omitted.
+the system as specified. Five specified modules still do not exist
+(`onchain`, `sentiment`, `macro`, `portfolio`, `execution`).
+
+The scoring model is no longer unvalidated *in principle* — `alpha validate`
+exists and works — but no verdict has been produced on real ingested history.
+Until it has, every signal remains a hypothesis.
+
+The correlated factor set is now measured rather than assumed: trend and
+momentum correlate at roughly 0.88 in validation runs, meaning the five-factor
+composite has approximately three effective dimensions. That finding is
+documented in `AUDIT.md` and stands unresolved by design — reweighting before
+the evidence exists would be fitting to noise.
 
 The platform produces research, not recommendations. Nothing it outputs is
 financial advice.
