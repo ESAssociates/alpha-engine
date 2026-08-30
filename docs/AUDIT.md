@@ -253,11 +253,65 @@ framework* produces, and it would be produced whether or not the scoring
 engine exists. Establishing which of the two earns the money is the most
 valuable thing this codebase can currently tell its owner.
 
+### Sixth run — the control answered, and it contradicted my expectation
+
+| Arm | Trades | Win | Exp R | Total R | OOS IC | +folds |
+|-----|--------|-----|-------|---------|--------|--------|
+| current (shipped) | 210 | 46% | **+0.18** | +37.0 | +0.026 | 3/4 |
+| momentum (zero-IC control) | 238 | 45% | +0.17 | +41.6 | +0.008 | 4/4 |
+| volatility | 160 | 41% | +0.13 | +20.6 | **+0.115** | 3/4 |
+| equal | 218 | 43% | +0.11 | +23.3 | +0.034 | 2/4 |
+| **random_2** | 1046 | 38% | +0.04 | +40.4 | −0.004 | 2/4 |
+| **random_3** | 1018 | 38% | +0.03 | +27.0 | −0.003 | 2/4 |
+| **random_1** | 1007 | 37% | −0.01 | −11.3 | −0.005 | 2/4 |
+
+**I predicted random would match the model. It did not.** Every real
+weighting beat every random arm, by roughly +0.14R. Win rate separates
+cleanly: 43–46% for real selection against 37–38% for random, on a 1R/2R
+structure whose breakeven is ~33%. Random selection is barely above
+breakeven; real selection is clearly above it.
+
+So the two questions have **opposite answers**:
+
+- **Does weighting matter?** No. current +0.18R and momentum +0.17R are
+  indistinguishable. No reweighting is justified.
+- **Does selection matter?** Yes. ~+0.14R over chance on identical dates,
+  assets, gates and costs.
+
+**IC is measuring the wrong thing.** Volatility has 14× the IC of momentum
+and the *worst* expectancy of the four. Momentum has an IC of 0.008 and the
+most consistent record (4/4 folds). Rank correlation across the whole
+cross-section at a fixed horizon is simply not the question a stop-and-target
+strategy asks — it trades only the top of the distribution, exits on a price
+condition, and holds for a variable period. The non-monotone bucket ladder
+said the same thing earlier and I under-weighted it.
+
+**Three caveats that keep this from being good news yet.**
+
+1. **The trade counts are not matched.** Random arms opened ~1,020 trades
+   against ~210. Random scores re-randomise every bar, so an asset re-qualifies
+   constantly, while real scores are persistent. Comparing expectancy across a
+   5× difference in sample and turnover is not clean.
+2. **The margin is not significant.** With ~210 trades and R-multiple
+   dispersion near 1.3, the standard error on expectancy is ≈0.09R. A +0.14R
+   gap is ≈1.5 standard errors, on overlapping and correlated trades. It is a
+   point estimate pointing the right way, not a demonstrated edge.
+3. **Total R tells a different story from expectancy.** random_2 earned
+   +40.4R — as much as momentum's +41.6R — by taking five times the trades.
+   Selection improves return *per unit of risk deployed*, not gross return.
+
+`_verdict()` now reports both findings; previously the selection result was
+silently skipped whenever the weighting arms tied.
+
 ### Standing conclusion (updated)
 
-Unchanged and strengthened: **no capital should follow this model.** The
-ranking machinery has not demonstrated that it beats a coin flip on the same
-opportunity set. The paper ledger continues to run at zero cost.
+**No capital should follow this model** — but the reason has narrowed. The
+ranking is *not* decoration: it beats a coin flip on the same opportunity set
+by ~+0.14R, on an unmatched sample and at ~1.5 standard errors. What remains
+unsupported is the *five-factor composite specifically*, since a single
+zero-IC factor does just as well. The next tests are trade structure (stop
+multiple, reward-to-risk, exits) and a trade-count-matched selection control.
+The paper ledger continues to run at zero cost.
 
 ---
 

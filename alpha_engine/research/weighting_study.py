@@ -334,6 +334,7 @@ def _verdict(study: WeightingStudy) -> str:
 
     # --- the sharpest test: does selection beat chance? ---------------
     usable_randoms = [r for r in randoms if r.n_trades >= 30]
+    rand_mean = 0.0
     if usable_randoms:
         rand_exp = [r.expectancy_r for r in usable_randoms]
         rand_mean = float(np.mean(rand_exp))
@@ -354,6 +355,18 @@ def _verdict(study: WeightingStudy) -> str:
                 f"measurable on this sample"
             )
 
+    # Reaching here means selection DID beat chance. Say so explicitly —
+    # the weighting question and the selection question have different
+    # answers, and reporting only the first one hides the second.
+    rand_note = ""
+    if usable_randoms:
+        rand_note = (
+            f"; but every real arm beats random selection "
+            f"({rand_mean:+.2f}R avg, {min(r.n_trades for r in usable_randoms)}-"
+            f"{max(r.n_trades for r in usable_randoms)} trades), so SELECTION "
+            f"contributes even though WEIGHTING does not"
+        )
+
     control = next((r for r in real if r.name == "momentum"), None)
     if control is not None and control.n_trades >= 30:
         margin = best.expectancy_r - control.expectancy_r
@@ -361,7 +374,7 @@ def _verdict(study: WeightingStudy) -> str:
             return (
                 f"the zero-signal control ({control.expectancy_r:+.2f}R) matches "
                 f"the best weighting ({best.expectancy_r:+.2f}R); differences are "
-                f"noise and no reweighting is justified"
+                f"noise and no reweighting is justified{rand_note}"
             )
 
     if not best.consistent:

@@ -411,3 +411,24 @@ def test_random_arms_with_too_few_trades_are_ignored() -> None:
     verdict = _verdict(study)
     assert "RANDOM SELECTION MATCHES" not in verdict
     assert "leads out of sample" in verdict
+
+
+def test_verdict_separates_the_selection_and_weighting_questions() -> None:
+    """They can have different answers, and both must be reported.
+
+    Real run: every weighting beat random by ~0.15R (selection works) while
+    the weightings were indistinguishable from each other (weighting does
+    not). Reporting only the second finding buried the first.
+    """
+    from alpha_engine.research.weighting_study import WeightingStudy, _verdict
+
+    study = WeightingStudy(n_folds=4, train_bars=374, test_bars=93, horizon=20)
+    study.results = [
+        _result("current", 0.18, 210, 3, 4),
+        _result("momentum", 0.17, 238, 4, 4),
+        _result("random_1", 0.04, 1046, 2, 4),
+        _result("random_2", 0.02, 1018, 2, 4),
+    ]
+    verdict = _verdict(study)
+    assert "no reweighting is justified" in verdict
+    assert "SELECTION" in verdict and "WEIGHTING does not" in verdict
