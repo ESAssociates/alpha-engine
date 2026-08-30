@@ -274,3 +274,27 @@ def test_composite_backtest_charges_costs(session, params) -> None:
     panel = build_score_panel(session, p, min_universe=5)
     result = run_composite_backtest(panel, p)
     assert result.total_fees_usd > 0
+
+
+def test_short_window_still_produces_trades(session, params) -> None:
+    """Regression: a fold shorter than min_history_bars must still trade.
+
+    run_composite_backtest previously required min_history_bars WITHIN the
+    sliced window. Walk-forward folds are deliberately shorter than that,
+    so every asset was skipped and every fold returned zero trades — which
+    was then misread as the regime gate blocking everything.
+    """
+    seed_panel_universe(session, n_assets=6, n_bars=300)
+    p = research_params(params)
+    p.scoring.min_history_bars = 40
+    p.signals.min_composite = {"bull": 40.0, "neutral": 40.0, "bear": 40.0}
+    panel = build_score_panel(session, p, min_universe=3)
+
+    dates = panel.composite.index
+    window_start, window_end = dates[200], dates[260]      # 60 bars < 40? no: 60 > 40
+    assert (window_end - window_start).days < p.scoring.min_history_bars * 2
+
+    full = run_composite_backtest(panel, p)
+    sliced = run_composite_backtest(panel, p, window_start, window_end)
+    assert full.n_trades > 0
+    assert sliced.n_trades > 0, "a short fold must still be able to trade"

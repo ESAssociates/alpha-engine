@@ -79,8 +79,14 @@ def run_composite_backtest(
 
     for symbol in panel.composite.columns:
         close = panel.close[symbol].reindex(index).dropna()
-        if len(close) < params.scoring.min_history_bars:
+        if close.empty:
             continue
+        # NOTE: do NOT require min_history_bars of the SLICE. Eligibility
+        # is already encoded in the panel — ineligible dates carry NaN
+        # scores — and a walk-forward fold is deliberately shorter than
+        # the history requirement. Checking the slice length made every
+        # asset fail in every fold, producing zero trades and the false
+        # impression that the regime gate was responsible.
         scores = panel.composite[symbol].reindex(close.index)
         if scores.notna().sum() == 0:
             continue
