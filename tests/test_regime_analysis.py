@@ -17,6 +17,7 @@ from alpha_engine.research.regime_analysis import (
     FactorVerdict,
     analyse,
     analyse_factor,
+    beta_residual_returns,
     market_neutral_returns,
 )
 
@@ -75,47 +76,61 @@ def test_multiplicative_beta_is_caught_by_the_regime_split() -> None:
     assert "short-beta" in verdict.diagnosis
 
 
-def test_demeaning_cannot_remove_multiplicative_beta() -> None:
-    """Documents a real limitation, so the diagnostic is never over-trusted.
+def test_demeaning_cannot_change_a_rank_correlation() -> None:
+    """The void diagnostic, pinned so it is never reintroduced.
 
-    Returns of the form beta_i x market_t keep their cross-sectional
-    ordering after demeaning, so retention stays near 1.0 even though the
-    factor is pure beta. Only the regime split catches this.
+    Spearman uses ranks only. Subtracting a per-date constant from every
+    asset cannot reorder that date's cross-section, so the demeaned IC
+    equals the raw IC EXACTLY — for any input. An earlier version of this
+    module reported that number as a beta diagnostic; it carried no
+    information whatsoever.
     """
+    from alpha_engine.research.validation import information_coefficient
+
+    rng = np.random.default_rng(17)
+    scores = panel_frame(rng.normal(size=(200, 20)))
+    fwd = panel_frame(rng.normal(size=(200, 20)))
+
+    raw = information_coefficient(scores, fwd)
+    demeaned = information_coefficient(scores, market_neutral_returns(fwd))
+    pd.testing.assert_series_equal(raw, demeaned)
+
+
+def test_beta_residuals_remove_multiplicative_exposure() -> None:
+    """Residualising against the market must kill a pure-beta signal."""
     rng = np.random.default_rng(3)
-    betas = np.linspace(0.2, 2.0, 20)
-    scores = panel_frame(np.tile(100 - betas * 40, (200, 1)))
-    fwd = panel_frame(np.outer(rng.normal(-0.02, 0.03, 200), betas))
+    n = 400
+    dates = pd.date_range("2025-01-01", periods=n, freq="D", tz="UTC")
+    betas = np.linspace(0.3, 2.0, 10)
+    market_daily = rng.normal(-0.001, 0.03, n)
 
-    verdict = analyse_factor(
-        "vol_like", scores, fwd, market_neutral_returns(fwd),
-        pd.Series("bear", index=DATES),
-    )
-    assert verdict.retention > 0.9        # demeaning did NOT help
-    assert verdict.ic_overall > 0.3       # and the headline still looks great
+    prices = {}
+    for i, beta in enumerate(betas):
+        prices[f"S{i}"] = 100 * np.exp(np.cumsum(beta * market_daily))
+    prices["BTC"] = 100 * np.exp(np.cumsum(market_daily))
+    close = pd.DataFrame(prices, index=dates)
+
+    from alpha_engine.research.validation import forward_returns
+
+    fwd = forward_returns(close, 20)
+    residual = beta_residual_returns(close, fwd, "BTC", lookback=120)
+
+    # Returns are pure beta, so residuals must be ~0 once betas are known.
+    settled = residual.iloc[150:-25].abs().stack().dropna()
+    assert settled.median() < 0.02
 
 
-def test_additive_shock_is_removed_by_demeaning() -> None:
-    """Demeaning does work for common shocks that hit every asset equally."""
-    rng = np.random.default_rng(5)
-    scores = panel_frame(np.tile(np.arange(20, dtype=float), (200, 1)))
-    market = rng.normal(-0.02, 0.05, 200)
-    # Every asset gets the SAME move; scores carry no real information.
-    fwd = panel_frame(np.outer(market, np.ones(20)))
-    fwd = fwd + rng.normal(0, 1e-9, (200, 20))   # break exact ties
-
-    verdict = analyse_factor(
-        "noise", scores, fwd, market_neutral_returns(fwd),
-        pd.Series("bear", index=DATES),
-    )
-    assert abs(verdict.ic_market_neutral) < 0.2
+def test_beta_residual_requires_the_market_column() -> None:
+    close = panel_frame(np.ones((200, 20)))
+    with pytest.raises(ValueError, match="not in panel"):
+        beta_residual_returns(close, close, "BTC")
 
 
 def test_sign_flip_across_regimes_is_flagged() -> None:
     verdict = FactorVerdict(
         factor="v", ic_overall=0.11,
         ic_by_regime={"bull": -0.08, "bear": 0.20},
-        ic_market_neutral=0.08,       # retention 0.73, so not a beta artefact
+        ic_residual=0.08,       # retention 0.73, so not a beta artefact
         sign_flips=True,
     )
     assert "REGIME-DEPENDENT" in verdict.diagnosis
@@ -126,13 +141,13 @@ def test_genuine_cross_sectional_factor_is_credited() -> None:
     verdict = FactorVerdict(
         factor="real", ic_overall=0.06,
         ic_by_regime={"bull": 0.05, "bear": 0.07},
-        ic_market_neutral=0.055,
+        ic_residual=0.055,
     )
-    assert "survives demeaning" in verdict.diagnosis
+    assert "survives beta removal" in verdict.diagnosis
 
 
 def test_no_signal_is_reported_plainly() -> None:
-    verdict = FactorVerdict(factor="dead", ic_overall=0.001, ic_market_neutral=0.0)
+    verdict = FactorVerdict(factor="dead", ic_overall=0.001, ic_residual=0.0)
     assert verdict.diagnosis == "no signal"
 
 
@@ -140,7 +155,7 @@ def test_vanishing_after_demeaning_is_called_beta() -> None:
     verdict = FactorVerdict(
         factor="v", ic_overall=0.11,
         ic_by_regime={"bull": 0.10, "bear": 0.12},
-        ic_market_neutral=0.002,
+        ic_residual=0.002,
     )
     assert "BETA ARTEFACT" in verdict.diagnosis
     assert verdict.retention < 0.05
@@ -219,5 +234,5 @@ def test_perfect_cross_sectional_signal_survives_demeaning() -> None:
         "real", scores, fwd, market_neutral_returns(fwd),
         pd.Series("bull", index=DATES),
     )
-    assert verdict.ic_market_neutral == pytest.approx(1.0, abs=0.01)
-    assert "survives demeaning" in verdict.diagnosis
+    assert verdict.ic_residual == pytest.approx(1.0, abs=0.01)
+    assert "survives beta removal" in verdict.diagnosis

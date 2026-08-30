@@ -330,6 +330,7 @@ def cmd_validate(
     """
     from alpha_engine.backtesting.walkforward import walkforward_windows
     from alpha_engine.config import get_parameters
+    from alpha_engine.research.gate_analysis import analyse_gate
     from alpha_engine.research.panel import build_score_panel
     from alpha_engine.research.portfolio_backtest import run_composite_backtest
     from alpha_engine.research.regime_analysis import analyse
@@ -388,7 +389,7 @@ def cmd_validate(
             typer.echo(f"  highest pair: {worst[0]} / {worst[1]} = {worst[2]:.2f}")
 
         typer.echo(f"\n{'-' * 62}\nREGIME-CONDITIONAL DIAGNOSIS")
-        typer.echo("Does a factor survive once the market move is removed?\n")
+        typer.echo("Does a factor survive once each asset's beta is removed?\n")
         diag = analyse(panel, horizon=horizon_list[len(horizon_list) // 2])
         typer.echo(
             f"mean forward return by regime (h={diag.horizon}): "
@@ -398,7 +399,7 @@ def cmd_validate(
         )
         typer.echo(
             f"\n{'factor':<12} {'IC':>8} {'bull':>8} {'neutral':>8} {'bear':>8} "
-            f"{'demeaned':>9}  diagnosis"
+            f"{'residual':>9}  diagnosis"
         )
         for verdict in [diag.composite, *diag.factors]:
             r = verdict.ic_by_regime
@@ -408,8 +409,30 @@ def cmd_validate(
             )
             typer.echo(
                 f"{verdict.factor:<12} {verdict.ic_overall:>8.3f} {cells} "
-                f"{verdict.ic_market_neutral:>9.3f}  {verdict.diagnosis}"
+                f"{verdict.ic_residual:>9.3f}  {verdict.diagnosis}"
             )
+
+        typer.echo(f"\n{'-' * 62}\nREGIME GATE — does it help, or does it cost?")
+        gate = analyse_gate(panel, params, horizon=diag.horizon)
+        typer.echo(
+            f"\n{'regime':<10} {'dates':>7} {'mean fwd':>10} {'median':>10} {'% up':>7}"
+        )
+        for stat in gate.by_regime:
+            typer.echo(
+                f"{stat.regime:<10} {stat.n_dates:>7} "
+                f"{stat.mean_forward_return:>+10.2%} "
+                f"{stat.median_forward_return:>+10.2%} "
+                f"{stat.share_positive:>7.0%}"
+            )
+        typer.echo(f"\n{'variant':<10} {'trades':>7} {'win':>6} {'exp R':>8} {'PF':>6}  what it does")
+        for v in gate.variants:
+            pf = "-" if v.profit_factor == 0.0 else f"{v.profit_factor:.2f}"
+            typer.echo(
+                f"{v.name:<10} {v.n_trades:>7} {v.win_rate:>5.0%} "
+                f"{v.expectancy_r:>+8.2f} {pf:>6}  {v.description}"
+            )
+        if gate.note:
+            typer.echo(f"\n  {gate.note}")
 
         if walk_forward:
             typer.echo(f"\n{'-' * 62}\nWALK-FORWARD TRADE SIMULATION (out-of-sample)")

@@ -111,6 +111,58 @@ directly. Two diagnostics, catching different things:
   code and pinned by `test_demeaning_cannot_remove_multiplicative_beta`, so
   the diagnostic is never over-trusted.
 
+### Second run — hypothesis rejected, and a bug in my own diagnostic
+
+The regime-conditional run returned:
+
+| Factor | Overall | Bull | Neutral | Bear |
+|--------|---------|------|---------|------|
+| volatility | +0.110 | **+0.203** | +0.092 | +0.057 |
+
+**The short-beta hypothesis is rejected.** Volatility is positive in all
+three regimes and *strongest in bull* — the opposite of the predicted
+pattern. This is consistent with the low-volatility anomaly documented in
+equity markets, apparently present in crypto. It is not a market-timing
+artefact.
+
+**A void diagnostic was shipped and has been removed.** The "market-neutral"
+column reported values identical to the raw IC for every factor — not
+coincidence but proof. Spearman correlation uses ranks only, so subtracting a
+per-date constant from every asset cannot reorder that date's cross-section.
+The demeaned IC was *guaranteed* to equal the raw IC for any input. It looked
+informative and carried nothing.
+
+Replaced by `beta_residual_returns`: a trailing per-asset regression on the
+market gives a point-in-time beta, and the residual forward return is
+`fwd_i - beta_i x fwd_market`. That genuinely strips multiplicative exposure.
+The identity is pinned by `test_demeaning_cannot_change_a_rank_correlation`
+so the mistake is not repeated.
+
+### The gate may be inverted — H-4 escalated
+
+```
+mean forward return by regime (h=20): bull -2.15%  neutral -0.06%  bear +0.54%
+```
+
+Periods labelled **bull** — the only ones where the gate permits trading —
+were followed by the *worst* 20-day returns. Periods labelled **bear**, where
+it forbids everything, were followed by the *best*. That is the signature of a
+lagging indicator: a 50/200-SMA crossover confirms a trend only after much of
+the move has happened, so "bull" arrives near exhaustion and "bear" near
+capitulation.
+
+The gate is the most consequential rule in the platform — it blocked every
+signal for weeks and produced zero trades in the only walk-forward fold (125
+days, all bear). If it is inverted, it has not been protecting anything.
+
+`alpha_engine/research/gate_analysis.py` now measures this directly, comparing
+gate **ON / OFF / INVERTED** on identical data via both forward-return
+statistics and pooled trade simulation with real costs.
+
+**This is not a recommendation to invert the gate.** One two-year sample,
+predominantly falling, on a single venue is grounds for measuring a risk
+control — not for reversing one.
+
 ### Standing conclusion
 
 **The composite as specified has no demonstrated edge, and no capital should
