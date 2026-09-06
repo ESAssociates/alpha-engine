@@ -359,39 +359,48 @@ class PaperTrader:
         return stats
 
     # ------------------------------------------------------------------
-    def _mark_to_market(
-        self, session: Session, open_rows: list[PaperTrade]
-    ) -> tuple[float, int]:
-        """Value open positions at the latest stored close.
+    def open_position_marks(self, session: Session) -> list[tuple[str, float]]:
+        """Per-position unrealized P&L, newest first.
 
-        Returns (unrealized_pnl_usd, positions_marked). A position whose
-        symbol has no bars is skipped rather than valued at zero, and the
-        count is returned so the caller can say how many were priced.
-
-        The exit fee is charged against the mark. A position closed at
-        this price would pay it, so excluding it would make every open
-        position look slightly better than it could be realized for.
+        The summary said "2 open" and never named them, which left the
+        reader unable to connect the ledger line to the positions it
+        describes. Returned as a list so the caller decides how much to
+        show.
         """
-        if not open_rows:
-            return 0.0, 0
+        marks: list[tuple[str, float]] = []
         tf = self._params.scoring.timeframe
-        total = 0.0
-        marked = 0
-        for trade in open_rows:
+        for trade in self.open_positions(session):
             asset = session.get(Asset, trade.asset_id)
             if asset is None or not trade.quantity or not trade.entry_price:
                 continue
             try:
                 df = load_bars(session, asset.symbol, tf)
-            except Exception:
-                continue      # break the whole ledger summary
+            except Exception:  # a missing symbol must not break the summary
+                continue
             if df.empty:
                 continue
             mark = float(df["close"].iloc[-1])
+            # The exit fee is charged against the mark: a position closed
+            # here would pay it, so excluding it flatters every holding.
             exit_fee = trade.quantity * mark * self._fee
-            total += (mark - trade.entry_price) * trade.quantity - exit_fee
-            marked += 1
-        return total, marked
+            marks.append(
+                (asset.symbol, (mark - trade.entry_price) * trade.quantity - exit_fee)
+            )
+        return marks
+
+    def _mark_to_market(
+        self, session: Session, open_rows: list[PaperTrade]
+    ) -> tuple[float, int]:
+        """Total unrealized P&L and how many positions could be priced.
+
+        A position whose symbol has no bars is skipped rather than valued
+        at zero, and the count is returned so the caller can say how many
+        were actually marked.
+        """
+        if not open_rows:
+            return 0.0, 0
+        marks = self.open_position_marks(session)
+        return sum(pnl for _, pnl in marks), len(marks)
 
 def _aware(dt: datetime) -> datetime:
     """SQLite drops tzinfo; restore UTC so comparisons are safe."""

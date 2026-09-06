@@ -26,12 +26,20 @@ _MAX_LEN = 4000  # Telegram hard limit is 4096; margin for safety
 # ---------------------------------------------------------------- formatting
 
 
-def format_signal(signal: TradeSignal) -> str:
-    """One trade card as plain text (actionable or watchlist)."""
-    if signal.actionable:
-        header = f"{signal.symbol} — LONG  (confidence {signal.confidence:.0%})"
-    else:
+def format_signal(signal: TradeSignal, declined_reason: str = "") -> str:
+    """One trade card as plain text (actionable or watchlist).
+
+    ``declined_reason`` marks a signal that QUALIFIED but was not taken.
+    Without it the card is indistinguishable from a position that was
+    actually opened: same entry, same stop, same target, same size — and
+    a reader has no way to tell a trade from a hypothetical.
+    """
+    if not signal.actionable:
         header = f"[WATCHLIST] {signal.symbol} — not actionable this regime"
+    elif declined_reason:
+        header = f"[NOT TAKEN] {signal.symbol} — LONG qualified but was declined"
+    else:
+        header = f"{signal.symbol} — LONG  (confidence {signal.confidence:.0%})"
     lines = [
         header,
         f"entry   {signal.entry_price:,.4f}",
@@ -41,8 +49,12 @@ def format_signal(signal: TradeSignal) -> str:
         f"hold    ~{signal.expected_holding_bars} bars",
         "why:",
         *[f"  - {r}" for r in signal.reasoning],
-        "Research signal, not financial advice.",
     ]
+    if declined_reason:
+        lines.append(f"NOT OPENED: {declined_reason}")
+        lines.append("These are the levels it WOULD have used. No position exists.")
+    lines.append("Research signal, not financial advice.")
+    lines = [*lines]
     return "\n".join(lines)
 
 
@@ -78,6 +90,7 @@ def format_cycle_summary(
     ledger: dict[str, float],
     n_watchlist: int = 0,
     skips: list[tuple[str, str]] | None = None,
+    open_marks: list[tuple[str, float]] | None = None,
 ) -> str:
     """Header message summarizing one full cycle."""
     watch = f" | watchlist: {n_watchlist}" if n_watchlist else ""
@@ -107,6 +120,16 @@ def format_cycle_summary(
             f"\nwarning: {ledger['zero_cost_trades']:.0f} closed trade(s) carry "
             f"no costs — recorded before the fee fix, so shown GROSS"
         )
+    # "2 open" without naming them leaves the reader unable to connect
+    # the ledger line to the positions it describes.
+    holdings_txt = ""
+    if open_marks:
+        holdings_txt = "\nholding: " + ", ".join(
+            f"{sym} {pnl:+,.2f}" for sym, pnl in open_marks[:6]
+        )
+        if len(open_marks) > 6:
+            holdings_txt += f" +{len(open_marks) - 6} more"
+
     # A qualified signal that was declined is not a failure, but silence
     # about it looks like one.
     skip_txt = ""
@@ -126,7 +149,7 @@ def format_cycle_summary(
             f"{closed:.0f} closed, "
             f"win rate {ledger.get('win_rate', 0):.0%}, "
             f"realized ${realized:,.2f} "
-            f"(after ${fees:,.2f} costs){caveat}{mark_txt}{stale}{skip_txt}",
+            f"(after ${fees:,.2f} costs){caveat}{mark_txt}{holdings_txt}{stale}{skip_txt}",
         ]
     )
 

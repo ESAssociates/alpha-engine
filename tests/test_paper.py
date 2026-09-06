@@ -658,3 +658,93 @@ def test_audit_handles_an_empty_ledger(session, params, capsys) -> None:
     with _patched_session(session):
         cmd_trades(audit=True, limit=50)
     assert "No paper trades recorded yet" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- naming positions
+
+
+def test_open_positions_are_named_with_their_marks(session, params) -> None:
+    """"2 open" without symbols leaves the ledger line unreadable."""
+    trader = PaperTrader(params)
+    asset, _trade = _opened_trade(session, trader, params, entry=100.0, qty=10.0)
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0 + timedelta(days=i), open=100.0, high=112.0,
+               low=99.0, close=110.0, volume=1e6)
+        for i in range(1, 4)
+    ])
+    session.commit()
+
+    marks = trader.open_position_marks(session)
+    assert len(marks) == 1
+    symbol, pnl = marks[0]
+    assert symbol == "MRK"
+    assert 98.0 < pnl < 100.0          # +100 gross less the exit fee
+
+
+def test_marks_and_total_agree(session, params) -> None:
+    """The named figures must sum to the headline unrealized number."""
+    trader = PaperTrader(params)
+    asset, _trade = _opened_trade(session, trader, params, entry=100.0, qty=10.0)
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+               low=90.0, close=95.0, volume=1e6)
+        for i in range(1, 4)
+    ])
+    session.commit()
+
+    stats = trader.ledger_stats(session)
+    marks = trader.open_position_marks(session)
+    assert sum(p for _, p in marks) == pytest.approx(stats["unrealized_pnl_usd"])
+
+
+def test_summary_lists_the_open_symbols() -> None:
+    from alpha_engine.notifications.telegram import format_cycle_summary
+    from alpha_engine.scoring.schemas import Regime, RegimeState
+
+    msg = format_cycle_summary(
+        regime=RegimeState(regime=Regime.NEUTRAL, close=100.0, sma_fast=99.0,
+                           sma_slow=98.0, as_of=T0),
+        n_scored=108, n_signals=1, n_opened=0, n_closed=0,
+        ledger={"open": 2.0, "closed": 6.0, "win_rate": 0.83,
+                "total_pnl_usd": 904.45, "total_fees_usd": 4.78,
+                "unrealized_pnl_usd": 82.01, "marked_positions": 2.0},
+        open_marks=[("BTC", 145.20), ("HYPE", -63.19)],
+    )
+    assert "holding: BTC +145.20, HYPE -63.19" in msg
+
+
+def test_summary_truncates_a_long_holdings_list() -> None:
+    from alpha_engine.notifications.telegram import format_cycle_summary
+    from alpha_engine.scoring.schemas import Regime, RegimeState
+
+    msg = format_cycle_summary(
+        regime=RegimeState(regime=Regime.BULL, close=100.0, sma_fast=99.0,
+                           sma_slow=98.0, as_of=T0),
+        n_scored=10, n_signals=0, n_opened=0, n_closed=0,
+        ledger={"open": 8.0, "closed": 0.0, "win_rate": 0.0,
+                "total_pnl_usd": 0.0, "total_fees_usd": 0.0},
+        open_marks=[(f"S{i}", 1.0) for i in range(8)],
+    )
+    assert "+2 more" in msg
+
+
+def test_declined_signal_card_says_no_position_exists() -> None:
+    """A full trade card for a trade that was never taken misleads."""
+    from alpha_engine.notifications.telegram import format_signal
+
+    card = format_signal(
+        make_signal("SOL", entry=103.12),
+        declined_reason="average correlation 0.76 with 2 open position(s)",
+    )
+    assert "[NOT TAKEN]" in card
+    assert "NOT OPENED: average correlation 0.76" in card
+    assert "No position exists" in card
+
+
+def test_taken_signal_card_is_unchanged() -> None:
+    from alpha_engine.notifications.telegram import format_signal
+
+    card = format_signal(make_signal("SOL", entry=103.12))
+    assert "[NOT TAKEN]" not in card
+    assert "No position exists" not in card
+    assert "LONG  (confidence" in card

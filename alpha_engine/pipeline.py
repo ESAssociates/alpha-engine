@@ -89,11 +89,18 @@ class Pipeline:
             scan.regime, len(scan.scores), len(signals),
             len(opened), len(closed), ledger, len(watchlist),
             skips=trader.last_skips,
+            open_marks=trader.open_position_marks(session),
         )
         messages = [summary]
 
         # Signals and position events are always newsworthy.
-        messages.extend(format_signal(s) for s in signals)
+        # A declined signal still gets a card — it is research output —
+        # but the card must say no position was opened.
+        declined = dict(trader.last_skips)
+        messages.extend(
+            format_signal(s, declined_reason=declined.get(s.symbol, ""))
+            for s in signals
+        )
         messages.extend(format_position_event(t, session) for t in closed)
 
         # Watchlist repeats are not. Send on change, or once daily.
