@@ -181,3 +181,52 @@ class IngestionRun(Base):
     bars_written: Mapped[int] = mapped_column(Integer, default=0)
     quality_issues: Mapped[int] = mapped_column(Integer, default=0)
     detail: Mapped[str] = mapped_column(Text, default="")
+
+
+class SignalLog(Base):
+    """Every qualified signal, taken or not, with the reason.
+
+    Until this existed the record was one-sided. A signal that became a
+    position was written to ``paper_trades`` and kept forever; a signal
+    the risk gates declined was announced once on Telegram and then
+    forgotten. That makes the ledger look like the whole story when it is
+    only the half that got through.
+
+    The declined half is the more informative half. It says what the
+    gates are actually doing — how often concentration bites, how often
+    the book is simply full — and none of that could be reviewed after
+    the fact.
+
+    Rows are append-only and never updated. ``taken`` records the
+    decision at the moment it was made; the outcome lives in
+    ``paper_trades`` and is joined on symbol and timestamp.
+    """
+
+    __tablename__ = "signal_log"
+    __table_args__ = (
+        Index("ix_signal_log_ts", "ts"),
+        Index("ix_signal_log_symbol", "symbol"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    symbol: Mapped[str] = mapped_column(String(32))
+    #: False for watchlist entries — analysis, never candidates to trade.
+    actionable: Mapped[bool] = mapped_column(Boolean, default=True)
+    #: True if a paper position was opened from this signal.
+    taken: Mapped[bool] = mapped_column(Boolean, default=False)
+    #: Empty when taken; otherwise which gate refused and why.
+    decline_reason: Mapped[str] = mapped_column(Text, default="")
+
+    entry_price: Mapped[float] = mapped_column(Float, default=0.0)
+    stop_price: Mapped[float] = mapped_column(Float, default=0.0)
+    target_price: Mapped[float] = mapped_column(Float, default=0.0)
+    risk_reward: Mapped[float] = mapped_column(Float, default=0.0)
+    position_size_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    position_fraction: Mapped[float] = mapped_column(Float, default=0.0)
+    expected_holding_bars: Mapped[int] = mapped_column(Integer, default=0)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    composite_score: Mapped[float] = mapped_column(Float, default=0.0)
+    regime: Mapped[str] = mapped_column(String(16), default="")
+    #: The full explainability text, one reason per line.
+    reasoning: Mapped[str] = mapped_column(Text, default="")

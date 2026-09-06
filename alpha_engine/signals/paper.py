@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from alpha_engine.backtesting.data import load_bars
 from alpha_engine.config import Parameters, get_parameters
 from alpha_engine.core.logging import get_logger
-from alpha_engine.database.models import Asset, PaperTrade
+from alpha_engine.database.models import Asset, PaperTrade, SignalLog
 from alpha_engine.risk.concentration import check_concentration
 from alpha_engine.risk.sizing import portfolio_capacity
 from alpha_engine.signals.schemas import TradeSignal
@@ -94,6 +94,7 @@ class PaperTrader:
             if signal.symbol in live_symbols:
                 log.info("%s: position already live, signal skipped", signal.symbol)
                 self.last_skips.append((signal.symbol, "already live"))
+                self._log_signal(session, signal, taken=False, reason="already live")
                 continue
             allowed, reason = portfolio_capacity(
                 len(current) + len(opened), exposure, risk.paper_capital_usd, risk
@@ -101,6 +102,7 @@ class PaperTrader:
             if not allowed:
                 log.info("%s: %s — signal skipped", signal.symbol, reason)
                 self.last_skips.append((signal.symbol, reason))
+                self._log_signal(session, signal, taken=False, reason=reason)
                 continue
 
             asset = session.scalar(select(Asset).where(Asset.symbol == signal.symbol))
@@ -114,6 +116,7 @@ class PaperTrader:
             if not diversifying:
                 log.info("%s: %s — signal skipped", signal.symbol, why)
                 self.last_skips.append((signal.symbol, why))
+                self._log_signal(session, signal, taken=False, reason=why)
                 continue
             if why:
                 log.info("%s: %s", signal.symbol, why)
@@ -134,6 +137,7 @@ class PaperTrader:
             )
             session.add(trade)
             opened.append(trade)
+            self._log_signal(session, signal, taken=True, reason="")
             # Admit this position to the book BEFORE judging the next
             # signal, so the concentration and exposure gates see trades
             # opened earlier in this same cycle.
@@ -360,6 +364,39 @@ class PaperTrader:
         stats["marked_positions"] = float(marked)
         stats["net_pnl_usd"] = stats["total_pnl_usd"] + unrealized
         return stats
+
+    # ------------------------------------------------------------------
+    def _log_signal(
+        self, session: Session, signal: TradeSignal, *, taken: bool, reason: str
+    ) -> None:
+        """Write the decision down, whichever way it went.
+
+        Called for every actionable signal, so the journal records the
+        declined ones too. Failures here are swallowed deliberately: a
+        record-keeping problem must never stop a trade from being placed
+        or a cycle from completing.
+        """
+        try:
+            session.add(SignalLog(
+                ts=signal.created_at,
+                symbol=signal.symbol,
+                actionable=signal.actionable,
+                taken=taken,
+                decline_reason=reason,
+                entry_price=signal.entry_price,
+                stop_price=signal.stop_price,
+                target_price=signal.target_price,
+                risk_reward=signal.risk_reward,
+                position_size_usd=signal.position_size_usd,
+                position_fraction=signal.position_fraction,
+                expected_holding_bars=signal.expected_holding_bars,
+                confidence=signal.confidence,
+                composite_score=signal.composite_score,
+                regime=signal.regime,
+                reasoning="\n".join(signal.reasoning),
+            ))
+        except Exception:
+            log.warning("could not journal signal for %s", signal.symbol)
 
     # ------------------------------------------------------------------
     def open_position_marks(self, session: Session) -> list[tuple[str, float]]:

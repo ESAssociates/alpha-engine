@@ -703,3 +703,133 @@ def cmd_trades(
                 f"anecdotes, and a 100% win rate is what a small sample looks "
                 f"like, not what an edge looks like."
             )
+
+
+@app.command("journal")
+def cmd_journal(
+    limit: int = typer.Option(40, help="Most recent signals to show"),
+    only: str = typer.Option(
+        "all", help="all | taken | declined — filter the journal"
+    ),
+) -> None:
+    """Every signal the model produced, taken or declined, with reasons.
+
+    The ledger only ever showed the trades that got through. This shows
+    the decisions: what qualified, what it would have looked like, and
+    for anything refused, which gate refused it. Declined signals are the
+    more informative half — they are the record of the risk controls
+    doing their job, and nothing else preserves it.
+    """
+    from alpha_engine.database.models import Asset, PaperTrade, SignalLog
+
+    init_db()
+    with get_session_factory()() as session:
+        rows = list(session.scalars(select(SignalLog).order_by(SignalLog.ts.desc())))
+        if only == "taken":
+            rows = [r for r in rows if r.taken]
+        elif only == "declined":
+            rows = [r for r in rows if not r.taken]
+
+        if not rows:
+            typer.echo(
+                "\nNo journalled signals yet.\n\n"
+                "The journal starts from the first cycle after this feature\n"
+                "was deployed. Earlier declined signals were never recorded\n"
+                "anywhere and cannot be recovered — the trades that WERE\n"
+                "opened are all in `alpha trades --audit`."
+            )
+            return
+
+        # Outcome for anything that became a position.
+        symbols = {a.id: a.symbol for a in session.scalars(select(Asset))}
+        outcomes: dict[str, list[PaperTrade]] = {}
+        for t in session.scalars(select(PaperTrade)):
+            outcomes.setdefault(symbols.get(t.asset_id, "?"), []).append(t)
+
+        taken = sum(1 for r in rows if r.taken)
+        typer.echo(f"\n{'=' * 78}")
+        typer.echo(
+            f"SIGNAL JOURNAL — {len(rows)} signals, {taken} taken, "
+            f"{len(rows) - taken} declined"
+        )
+        typer.echo(f"{'=' * 78}")
+
+        for r in rows[:limit]:
+            verdict = "TAKEN" if r.taken else "NOT TAKEN"
+            typer.echo(f"\n{'-' * 78}")
+            typer.echo(f"{r.ts:%Y-%m-%d %H:%M} UTC  {r.symbol}  —  {verdict}")
+            typer.echo(f"{'-' * 78}")
+            risk = r.entry_price - r.stop_price
+            typer.echo(f"  entry    {r.entry_price:>14,.4f}")
+            typer.echo(
+                f"  stop     {r.stop_price:>14,.4f}   "
+                f"(risk {risk:,.4f}/unit, "
+                f"{(risk / r.entry_price * 100) if r.entry_price else 0:.1f}% below entry)"
+            )
+            typer.echo(
+                f"  target   {r.target_price:>14,.4f}   (R:R {r.risk_reward:.1f})"
+            )
+            typer.echo(
+                f"  size     {'$' + format(r.position_size_usd, ',.0f'):>14}   "
+                f"({r.position_fraction:.0%} of capital, "
+                f"risking ${risk / r.entry_price * r.position_size_usd if r.entry_price else 0:,.0f})"
+            )
+            typer.echo(f"  hold     {r.expected_holding_bars:>14} bars")
+            typer.echo(
+                f"  score    {r.composite_score:>14.0f}   "
+                f"(confidence {r.confidence:.0%}, regime {r.regime})"
+            )
+            typer.echo("  why:")
+            for line in (r.reasoning or "").split("\n"):
+                if line.strip():
+                    typer.echo(f"    - {line}")
+
+            if r.taken:
+                match = [
+                    t for t in outcomes.get(r.symbol, [])
+                    if abs((_as_utc(t.opened_at) - _as_utc(r.ts)).total_seconds()) < 3600
+                ]
+                if match:
+                    t = match[0]
+                    if t.status == "closed":
+                        typer.echo(
+                            f"  OUTCOME: {t.exit_reason} at {t.exit_price:,.4f} "
+                            f"after {t.bars_held} bars — "
+                            f"P&L ${t.pnl_usd or 0:+,.2f} (fees ${t.fees_usd or 0:,.2f})"
+                        )
+                    elif t.status == "open":
+                        typer.echo(
+                            f"  OUTCOME: still open, filled at {t.entry_price:,.4f} "
+                            f"({t.bars_held} bars held)"
+                        )
+                    else:
+                        typer.echo(f"  OUTCOME: {t.status}")
+                else:
+                    typer.echo("  OUTCOME: pending fill")
+            else:
+                typer.echo(f"  DECLINED BY RISK CONTROL: {r.decline_reason}")
+                typer.echo("  No position was opened. The levels above are hypothetical.")
+
+        if len(rows) > limit:
+            typer.echo(f"\n  ... {len(rows) - limit} older signals not shown "
+                       f"(raise --limit)")
+
+        # Which gate is doing the work?
+        declined = [r for r in rows if not r.taken]
+        if declined:
+            tally: dict[str, int] = {}
+            for r in declined:
+                key = r.decline_reason.split("(")[0].split("—")[0].strip()[:52]
+                tally[key] = tally.get(key, 0) + 1
+            typer.echo(f"\n{'-' * 78}")
+            typer.echo("WHY SIGNALS WERE DECLINED")
+            typer.echo(f"{'-' * 78}")
+            for reason, n in sorted(tally.items(), key=lambda kv: -kv[1]):
+                typer.echo(f"  {n:>4}x  {reason}")
+
+
+def _as_utc(dt):
+    """SQLite drops tzinfo; restore UTC so comparisons are safe."""
+    from datetime import timezone as _tz
+
+    return dt if dt.tzinfo else dt.replace(tzinfo=_tz.utc)

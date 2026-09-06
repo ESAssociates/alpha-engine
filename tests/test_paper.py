@@ -809,3 +809,135 @@ def test_exposure_accumulates_within_one_cycle(session, params) -> None:
     opened = trader.open_from_signals(session, signals)
     assert len(opened) == 2, "the third must breach the 15% exposure cap"
     assert any("exposure" in why for _, why in trader.last_skips)
+
+
+# ---------------------------------------------------------------- signal journal
+
+
+def test_taken_and_declined_signals_are_both_journalled(session, params) -> None:
+    """The declined half is the record of the risk controls working."""
+    from alpha_engine.database.models import SignalLog
+
+    params.risk.max_concurrent_positions = 1
+    trader = PaperTrader(params)
+    for sym in ("AAA", "BBB"):
+        asset = upsert_asset(session, symbol=sym, name=sym)
+        upsert_bars(session, asset.id, params.scoring.timeframe, [
+            Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+                   low=99.0, close=100.0, volume=1e6)
+            for i in range(4)
+        ])
+    session.commit()
+
+    trader.open_from_signals(session, [make_signal("AAA"), make_signal("BBB")])
+    rows = {r.symbol: r for r in session.scalars(select(SignalLog))}
+    assert rows["AAA"].taken is True
+    assert rows["AAA"].decline_reason == ""
+    assert rows["BBB"].taken is False
+    assert "max concurrent positions" in rows["BBB"].decline_reason
+
+
+def test_journal_preserves_the_full_trade_geometry(session, params) -> None:
+    """Entry, stop, target, size and hold must survive for later review."""
+    from alpha_engine.database.models import SignalLog
+
+    trader = PaperTrader(params)
+    asset = upsert_asset(session, symbol="AAA", name="AAA")
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+               low=99.0, close=100.0, volume=1e6)
+        for i in range(4)
+    ])
+    session.commit()
+
+    sig = make_signal("AAA", entry=100.0)
+    trader.open_from_signals(session, [sig])
+    row = session.scalar(select(SignalLog))
+    assert row.entry_price == sig.entry_price
+    assert row.stop_price == sig.stop_price
+    assert row.target_price == sig.target_price
+    assert row.position_size_usd == sig.position_size_usd
+    assert row.expected_holding_bars == sig.expected_holding_bars
+    assert row.reasoning
+
+
+def test_journal_command_separates_taken_from_declined(session, params, capsys) -> None:
+    from alpha_engine.cli import cmd_journal
+
+    params.risk.max_concurrent_positions = 1
+    trader = PaperTrader(params)
+    for sym in ("AAA", "BBB"):
+        asset = upsert_asset(session, symbol=sym, name=sym)
+        upsert_bars(session, asset.id, params.scoring.timeframe, [
+            Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+                   low=99.0, close=100.0, volume=1e6)
+            for i in range(4)
+        ])
+    session.commit()
+    trader.open_from_signals(session, [make_signal("AAA"), make_signal("BBB")])
+
+    with _patched_session(session):
+        cmd_journal(limit=40, only="all")
+    out = capsys.readouterr().out
+    assert "1 taken, 1 declined" in out
+    assert "DECLINED BY RISK CONTROL" in out
+    assert "The levels above are hypothetical" in out
+    assert "WHY SIGNALS WERE DECLINED" in out
+
+
+def test_journal_command_explains_an_empty_history(session, params, capsys) -> None:
+    """Declined signals before this feature existed cannot be recovered."""
+    from alpha_engine.cli import cmd_journal
+
+    with _patched_session(session):
+        cmd_journal(limit=40, only="all")
+    out = capsys.readouterr().out
+    assert "No journalled signals yet" in out
+    assert "cannot be recovered" in out
+
+
+def test_journal_filter_selects_only_declined(session, params, capsys) -> None:
+    from alpha_engine.cli import cmd_journal
+
+    params.risk.max_concurrent_positions = 1
+    trader = PaperTrader(params)
+    for sym in ("AAA", "BBB"):
+        asset = upsert_asset(session, symbol=sym, name=sym)
+        upsert_bars(session, asset.id, params.scoring.timeframe, [
+            Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+                   low=99.0, close=100.0, volume=1e6)
+            for i in range(4)
+        ])
+    session.commit()
+    trader.open_from_signals(session, [make_signal("AAA"), make_signal("BBB")])
+
+    with _patched_session(session):
+        cmd_journal(limit=40, only="declined")
+    out = capsys.readouterr().out
+    assert "BBB" in out
+    assert "0 taken, 1 declined" in out
+
+
+def test_journalling_failure_never_blocks_a_trade(session, params) -> None:
+    """Record-keeping must not be able to stop the cycle."""
+    trader = PaperTrader(params)
+    asset = upsert_asset(session, symbol="AAA", name="AAA")
+    upsert_bars(session, asset.id, params.scoring.timeframe, [
+        Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+               low=99.0, close=100.0, volume=1e6)
+        for i in range(4)
+    ])
+    session.commit()
+
+    import alpha_engine.signals.paper as paper_mod
+
+    def _explode(**kwargs):
+        raise RuntimeError("journal table is unavailable")
+
+    original = paper_mod.SignalLog
+    paper_mod.SignalLog = _explode
+    try:
+        opened = trader.open_from_signals(session, [make_signal("AAA")])
+    finally:
+        paper_mod.SignalLog = original
+    assert len(opened) == 1, "the trade must still be opened"
