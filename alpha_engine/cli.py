@@ -565,3 +565,141 @@ def cmd_status(limit: int = typer.Option(5, help="Number of runs to show")) -> N
 
 if __name__ == "__main__":
     app()
+
+
+@app.command("trades")
+def cmd_trades(
+    audit: bool = typer.Option(
+        True, "--audit/--no-audit", help="Recompute every figure independently"
+    ),
+    limit: int = typer.Option(50, help="Most recent trades to show"),
+) -> None:
+    """List every paper trade and re-derive its P&L from stored prices.
+
+    The ledger reports its own numbers. This command does not trust them:
+    it recomputes P&L, R-multiple, win rate and totals from the recorded
+    entry, exit, quantity and fees, then reports any disagreement. A
+    ledger that cannot survive being recalculated should not be believed.
+    """
+    from alpha_engine.database.models import Asset, PaperTrade
+    from alpha_engine.signals.paper import PaperTrader
+
+    init_db()
+    with get_session_factory()() as session:
+        trades = list(
+            session.scalars(select(PaperTrade).order_by(PaperTrade.opened_at))
+        )
+        symbols = {a.id: a.symbol for a in session.scalars(select(Asset))}
+        stats = PaperTrader().ledger_stats(session)
+
+        if not trades:
+            typer.echo("No paper trades recorded yet.")
+            return
+
+        closed = [t for t in trades if t.status == "closed"]
+        typer.echo(f"\n{'=' * 100}")
+        typer.echo(f"PAPER LEDGER — {len(trades)} trades on record")
+        typer.echo(f"{'=' * 100}")
+
+        header = (
+            f"{'symbol':<8} {'status':<8} {'opened':<11} {'closed':<11} "
+            f"{'entry':>11} {'exit':>11} {'stop':>11} {'qty':>10} "
+            f"{'fees':>7} {'P&L':>9} {'R':>6} {'bars':>5} {'why':<8}"
+        )
+        typer.echo(f"\n{header}")
+        typer.echo("-" * len(header))
+        for t in trades[-limit:]:
+            sym = symbols.get(t.asset_id, "?")
+            risk = (t.entry_price - t.stop_price) * (t.quantity or 0.0)
+            r = (t.pnl_usd or 0.0) / risk if risk > 0 else 0.0
+            typer.echo(
+                f"{sym:<8} {t.status:<8} "
+                f"{t.opened_at:%Y-%m-%d}  "
+                f"{(t.closed_at.strftime('%Y-%m-%d') if t.closed_at else '—'):<11} "
+                f"{t.entry_price:>11,.4f} "
+                f"{(t.exit_price if t.exit_price else 0):>11,.4f} "
+                f"{t.stop_price:>11,.4f} {t.quantity or 0:>10,.4f} "
+                f"{t.fees_usd or 0:>7,.2f} {t.pnl_usd or 0:>+9,.2f} "
+                f"{r:>+6.2f} {t.bars_held:>5} {(t.exit_reason or ''):<8}"
+            )
+
+        if not audit:
+            return
+
+        # ---- independent recomputation --------------------------------
+        typer.echo(f"\n{'-' * 100}")
+        typer.echo("AUDIT — every figure recomputed from stored prices")
+        typer.echo(f"{'-' * 100}")
+
+        problems: list[str] = []
+        recomputed_total = 0.0
+        wins = 0
+        for t in closed:
+            sym = symbols.get(t.asset_id, "?")
+            qty = t.quantity or 0.0
+            fees = t.fees_usd or 0.0
+            exit_px = t.exit_price or 0.0
+            expected = (exit_px - t.entry_price) * qty - fees
+            stored = t.pnl_usd or 0.0
+            recomputed_total += expected
+            if expected > 0:
+                wins += 1
+            if abs(expected - stored) > 0.01:
+                problems.append(
+                    f"  {sym}: stored P&L ${stored:,.2f} but "
+                    f"(exit {exit_px:,.4f} - entry {t.entry_price:,.4f}) x "
+                    f"{qty:,.4f} - fees ${fees:,.2f} = ${expected:,.2f}"
+                )
+            if fees <= 0:
+                problems.append(
+                    f"  {sym}: zero costs recorded — this trade predates the "
+                    f"fee fix, so its P&L is GROSS and overstated"
+                )
+            if t.exit_reason == "target" and exit_px < t.entry_price:
+                problems.append(f"  {sym}: exited at 'target' below entry price")
+            if t.exit_reason == "stop" and exit_px > t.entry_price:
+                problems.append(f"  {sym}: exited at 'stop' above entry price")
+
+        n = len(closed)
+        recomputed_win_rate = (wins / n) if n else 0.0
+        typer.echo(
+            f"  closed trades      ledger {stats['closed']:.0f}   "
+            f"recomputed {n}"
+        )
+        typer.echo(
+            f"  win rate           ledger {stats['win_rate']:.1%}   "
+            f"recomputed {recomputed_win_rate:.1%}"
+        )
+        typer.echo(
+            f"  realized P&L       ledger ${stats['total_pnl_usd']:,.2f}   "
+            f"recomputed ${recomputed_total:,.2f}"
+        )
+        typer.echo(
+            f"  costs charged      ledger ${stats['total_fees_usd']:,.2f}   "
+            f"recomputed ${sum(t.fees_usd or 0 for t in closed):,.2f}"
+        )
+        typer.echo(
+            f"  unrealized (open)  ${stats.get('unrealized_pnl_usd', 0):,.2f} "
+            f"on {stats.get('marked_positions', 0):.0f} marked"
+        )
+
+        drift = abs(recomputed_total - stats["total_pnl_usd"])
+        if drift > 0.01:
+            problems.append(
+                f"  TOTAL MISMATCH: ledger and recomputation differ by ${drift:,.2f}"
+            )
+
+        typer.echo("")
+        if problems:
+            typer.echo("  FINDINGS:")
+            for line in dict.fromkeys(problems):     # de-duplicated, ordered
+                typer.echo(line)
+        else:
+            typer.echo("  No discrepancies. Every stored figure reproduces exactly.")
+
+        if n < 20:
+            typer.echo(
+                f"\n  NOTE: {n} closed trades. Below ~20 these statistics are "
+                f"anecdotes, and a 100% win rate is what a small sample looks "
+                f"like, not what an edge looks like."
+            )

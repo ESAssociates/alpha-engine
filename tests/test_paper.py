@@ -8,6 +8,7 @@ slippage the backtester charges.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -545,3 +546,115 @@ def test_message_truncates_a_long_skip_list() -> None:
         skips=[(f"S{i}", "full") for i in range(5)],
     )
     assert "+2 more" in msg
+
+
+# ---------------------------------------------------------------- audit command
+
+
+@contextmanager
+def _patched_session(session):
+    """Point the CLI at the test session instead of the real database.
+
+    The command is exercised end to end rather than through a refactored
+    helper, because the thing being tested IS what the workflow runs.
+    """
+    import alpha_engine.cli as cli
+
+    def _factory():
+        @contextmanager
+        def _ctx():
+            yield session
+        return _ctx()
+
+    original_factory, original_init = cli.get_session_factory, cli.init_db
+    cli.get_session_factory = lambda: (lambda: _factory())
+    cli.init_db = lambda: None
+    try:
+        yield
+    finally:
+        cli.get_session_factory, cli.init_db = original_factory, original_init
+
+
+def _closed_trade(session, symbol: str, entry: float, exit_px: float,
+                  qty: float, fees: float, pnl: float | None = None,
+                  reason: str = "target"):
+    """A closed trade whose stored P&L can be made deliberately wrong."""
+    from alpha_engine.database.models import PaperTrade
+
+    asset = upsert_asset(session, symbol=symbol, name=symbol)
+    session.flush()
+    trade = PaperTrade(
+        asset_id=asset.id, status="closed",
+        signal_price=entry, entry_price=entry, quantity=qty,
+        stop_price=entry * 0.95, target_price=entry * 1.10,
+        size_usd=entry * qty, opened_at=T0, closed_at=T0 + timedelta(days=2),
+        exit_price=exit_px, exit_reason=reason, bars_held=2,
+        fees_usd=fees,
+        pnl_usd=(exit_px - entry) * qty - fees if pnl is None else pnl,
+        regime_at_entry="neutral", composite_at_entry=80.0, confidence=0.6,
+    )
+    session.add(trade)
+    session.commit()
+    return trade
+
+
+def test_audit_passes_a_consistent_ledger(session, params, capsys) -> None:
+    from alpha_engine.cli import cmd_trades
+
+    _closed_trade(session, "AAA", entry=100.0, exit_px=110.0, qty=5.0, fees=1.05)
+    with _patched_session(session):
+        cmd_trades(audit=True, limit=50)
+    out = capsys.readouterr().out
+    assert "No discrepancies" in out
+    assert "reproduces exactly" in out
+
+
+def test_audit_catches_a_falsified_pnl(session, params, capsys) -> None:
+    """The point of the command: stored figures must survive recomputation."""
+    from alpha_engine.cli import cmd_trades
+
+    _closed_trade(session, "BAD", entry=100.0, exit_px=90.0, qty=5.0,
+                  fees=1.0, pnl=999.0)          # claims profit on a loss
+    with _patched_session(session):
+        cmd_trades(audit=True, limit=50)
+    out = capsys.readouterr().out
+    assert "stored P&L $999.00" in out
+    assert "TOTAL MISMATCH" in out
+
+
+def test_audit_flags_zero_cost_trades_as_gross(session, params, capsys) -> None:
+    from alpha_engine.cli import cmd_trades
+
+    _closed_trade(session, "OLD", entry=100.0, exit_px=110.0, qty=5.0, fees=0.0)
+    with _patched_session(session):
+        cmd_trades(audit=True, limit=50)
+    assert "GROSS and overstated" in capsys.readouterr().out
+
+
+def test_audit_flags_an_impossible_exit_reason(session, params, capsys) -> None:
+    """A 'target' exit below entry means the exit logic is broken."""
+    from alpha_engine.cli import cmd_trades
+
+    _closed_trade(session, "ODD", entry=100.0, exit_px=80.0, qty=5.0,
+                  fees=1.0, reason="target")
+    with _patched_session(session):
+        cmd_trades(audit=True, limit=50)
+    assert "exited at 'target' below entry price" in capsys.readouterr().out
+
+
+def test_audit_warns_on_small_samples(session, params, capsys) -> None:
+    from alpha_engine.cli import cmd_trades
+
+    _closed_trade(session, "AAA", entry=100.0, exit_px=110.0, qty=5.0, fees=1.05)
+    with _patched_session(session):
+        cmd_trades(audit=True, limit=50)
+    out = capsys.readouterr().out
+    assert "not what an edge looks like" in out
+
+
+def test_audit_handles_an_empty_ledger(session, params, capsys) -> None:
+    from alpha_engine.cli import cmd_trades
+
+    with _patched_session(session):
+        cmd_trades(audit=True, limit=50)
+    assert "No paper trades recorded yet" in capsys.readouterr().out

@@ -57,6 +57,13 @@ jobs:
           alpha run-cycle | tee cycle.out
           echo "summary=$(tail -1 cycle.out)" >> "$GITHUB_OUTPUT"
 
+      # The ledger's own numbers, independently recomputed from stored
+      # prices. Printed into the run log so the trade record can be
+      # checked without downloading anything.
+      - name: Audit the paper ledger
+        if: always()
+        run: alpha trades --audit || echo "ledger audit skipped (no data yet)"
+
       - name: Generate HTML report
         if: always()
         run: alpha report --out report.html || echo "report skipped (no data yet)"
