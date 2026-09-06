@@ -134,6 +134,9 @@ class PaperTrader:
             )
             session.add(trade)
             opened.append(trade)
+            # Admit this position to the book BEFORE judging the next
+            # signal, so the concentration and exposure gates see trades
+            # opened earlier in this same cycle.
             exposure += trade.size_usd
             live_symbols.add(signal.symbol)
 

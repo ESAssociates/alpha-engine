@@ -748,3 +748,64 @@ def test_taken_signal_card_is_unchanged() -> None:
     assert "[NOT TAKEN]" not in card
     assert "No position exists" not in card
     assert "LONG  (confidence" in card
+
+
+def test_correlated_batch_is_gated_within_one_cycle(session, params) -> None:
+    """Signals arriving TOGETHER must still be checked against each other.
+
+    The Aug-2026 ledger opened BTC, PUMP and XMR on the same day and all
+    three rallied together — three names, one bet. This pins the property
+    that makes that a config question rather than a bug: a position opened
+    earlier in the loop is visible to the gate judging the next signal.
+    """
+    import numpy as np
+
+    params.concentration.enabled = True
+    params.concentration.max_pairwise_correlation = 0.5
+    params.concentration.lookback_bars = 30
+    trader = PaperTrader(params)
+
+    # Two symbols whose returns are near-identical by construction.
+    rng = np.random.default_rng(0)
+    steps = rng.normal(0, 0.02, 60)
+    for sym in ("AAA", "BBB"):
+        asset = upsert_asset(session, symbol=sym, name=sym)
+        px = 100 * np.exp(np.cumsum(steps))
+        upsert_bars(session, asset.id, params.scoring.timeframe, [
+            Candle(ts=T0 + timedelta(days=i), open=float(px[i]),
+                   high=float(px[i] * 1.01), low=float(px[i] * 0.99),
+                   close=float(px[i]), volume=1e6)
+            for i in range(60)
+        ])
+    session.commit()
+
+    opened = trader.open_from_signals(
+        session, [make_signal("AAA"), make_signal("BBB")]
+    )
+    assert len(opened) == 1, "the second correlated signal must be declined"
+    assert trader.last_skips, "and the reason must be recorded"
+    assert "correlat" in trader.last_skips[0][1]
+
+
+def test_exposure_accumulates_within_one_cycle(session, params) -> None:
+    """The total-exposure cap must see trades opened moments earlier."""
+    params.concentration.enabled = False
+    params.risk.max_concurrent_positions = 10
+    params.risk.max_total_exposure_fraction = 0.15   # ~$1,500 of $10,000
+    trader = PaperTrader(params)
+
+    for sym in ("AAA", "BBB", "CCC"):
+        asset = upsert_asset(session, symbol=sym, name=sym)
+        upsert_bars(session, asset.id, params.scoring.timeframe, [
+            Candle(ts=T0 + timedelta(days=i), open=100.0, high=101.0,
+                   low=99.0, close=100.0, volume=1e6)
+            for i in range(4)
+        ])
+    session.commit()
+
+    signals = [make_signal(s) for s in ("AAA", "BBB", "CCC")]
+    for sig in signals:
+        sig.position_size_usd = 800.0
+    opened = trader.open_from_signals(session, signals)
+    assert len(opened) == 2, "the third must breach the 15% exposure cap"
+    assert any("exposure" in why for _, why in trader.last_skips)
