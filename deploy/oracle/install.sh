@@ -118,7 +118,11 @@ make_home() {
 }
 
 ask_settings() {
-    if [ -f "$ENV_FILE" ]; then
+    # If the connection drops halfway through the questions, a half-filled
+    # file is left behind. Keeping that would mean a model that runs and
+    # never says a word, so anything incomplete is asked again.
+    if grep -Eqs '^TELEGRAM_BOT_TOKEN="[^"]+"' "$ENV_FILE" &&
+        grep -Eqs '^TELEGRAM_CHAT_ID="[^"]+"' "$ENV_FILE"; then
         step "Keeping the Telegram details already saved"
     else
         step "Connecting Telegram"
