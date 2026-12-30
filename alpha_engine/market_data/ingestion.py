@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from alpha_engine.config import Parameters, get_parameters
 from alpha_engine.core.exceptions import ProviderError
 from alpha_engine.core.logging import get_logger
-from alpha_engine.database.models import Asset, IngestionRun
+from alpha_engine.database.models import Asset, IngestionRun, PaperTrade
 from alpha_engine.database.repository import latest_bar_ts, upsert_asset, upsert_bars
 from alpha_engine.market_data.base import ListingsProvider, OHLCVProvider
 from alpha_engine.market_data.quality import has_blocking_errors, validate_series
@@ -76,7 +76,29 @@ class IngestionService:
                 log.info("deactivated %s (left universe)", asset.symbol)
 
         session.flush()
+        for asset in self.held_outside_universe(session):
+            asset.exchange_symbol = pairs.get(asset.symbol, asset.exchange_symbol)
+        session.flush()
         return assets
+
+    # ------------------------------------------------------------------
+    def held_outside_universe(self, session: Session) -> list[Asset]:
+        """Coins that left the universe while a paper trade is still live.
+
+        They are never bought again, but they must keep receiving prices.
+        Without that, a coin that collapses far enough to fail the size
+        filters stops being priced just as its stop is hit. The trade then
+        stays open for ever at an old price: the worst losers never reach
+        the record, and each one occupies a position slot.
+        """
+        live = select(PaperTrade.asset_id).where(
+            PaperTrade.status.in_(("pending", "open"))
+        )
+        return list(
+            session.scalars(
+                select(Asset).where(Asset.is_active.is_(False), Asset.id.in_(live))
+            )
+        )
 
     # ------------------------------------------------------------------
     def ingest_asset(self, session: Session, asset: Asset, timeframe: str) -> tuple[int, int]:
@@ -127,20 +149,37 @@ class IngestionService:
         total_bars = 0
         total_issues = 0
         processed = 0
+        attempts = 0
+        failures = 0
         try:
-            assets = self.sync_universe(session)
+            assets = [*self.sync_universe(session), *self.held_outside_universe(session)]
             for asset in assets:
+                if not asset.exchange_symbol:
+                    log.warning(
+                        "%s has a live paper trade but no market on this exchange; "
+                        "it cannot be priced", asset.symbol,
+                    )
+                    continue
                 for timeframe in self._params.market_data.timeframes:
+                    attempts += 1
                     try:
                         written, issues = self.ingest_asset(session, asset, timeframe)
                         total_bars += written
                         total_issues += issues
                     except ProviderError as exc:
                         total_issues += 1
+                        failures += 1
                         log.error("provider failure %s %s: %s", asset.symbol, timeframe, exc)
                 processed += 1
                 session.commit()  # commit per asset: partial progress survives crashes
-            run.status = "success"
+            # One coin failing is normal. Every coin failing means the
+            # exchange is unreachable, and calling that a success would let
+            # the model trade on old prices without anyone noticing.
+            if attempts and failures == attempts:
+                run.status = "failed"
+                run.detail = "every price download failed"
+            else:
+                run.status = "success"
         except Exception as exc:
             run.status = "failed"
             run.detail = str(exc)

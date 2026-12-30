@@ -1,0 +1,10 @@
+[Unit]
+Description=Send the Alpha Engine weekly report
+
+[Timer]
+# Sunday 18:30 UTC is Monday 00:00 in India.
+OnCalendar=Sun *-*-* 18:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -142,7 +142,8 @@ alpha-engine/
 │       └── report.py      (244)   Self-contained HTML report
 ├── tests/                 2,931 lines · 196 tests
 ├── config/settings.yaml           All tunable parameters
-└── .github/workflows/             ci.yml · scan.yml · weekly-report.yml
+├── deploy/oracle/                 installer, schedule and upkeep of the live machine
+└── .github/workflows/             ci.yml (tests) · validate.yml (manual research)
 ```
 
 ---
@@ -997,31 +998,35 @@ allows scanning yesterday's data.
 
 ## 19. Deployment
 
-### 19.1 Workflows
+The model runs on an Oracle Cloud machine (Ubuntu 24.04, 1 GB memory,
+shared with V5). See [DEPLOYMENT_ORACLE.md](DEPLOYMENT_ORACLE.md)
+for how to install it and look after it.
 
-| File | Trigger | Purpose |
-|------|---------|---------|
-| `ci.yml` | push, PR | `ruff check` + `pytest` on Python 3.12 |
-| `scan.yml` | cron `17 */4 * * *`, manual | Full research cycle; publishes report artifact; Telegram failure ping |
-| `weekly-report.yml` | cron `30 18 * * 0`, manual | Emails the detailed report |
+### 19.1 Schedule
+
+| Unit | When (UTC) | Purpose |
+|------|------------|---------|
+| `alpha-scan.timer` | 00:17, then every 4 hours | Full research cycle, then a local backup |
+| `alpha-weekly.timer` | Sunday 18:30 | Report and a copy of all trades, sent to Telegram |
+| `alpha-alert@.service` | when either job fails | Tells the owner on Telegram |
+
+GitHub runs `ci.yml` (`ruff`, `shellcheck`, `pytest`) on every push, and
+`validate.yml` when started by hand.
 
 ### 19.2 State persistence
 
-SQLite in `data/`, persisted between runs via the Actions cache
-(`market-db-<run_id>` with `market-db-` restore prefix). If evicted, the next
-run re-backfills automatically.
+SQLite at `/var/lib/alpha-engine/alpha_engine.sqlite3`. `alpha backup` takes a
+consistent copy with SQLite's online backup and exports all trades to CSV.
+`alpha restore-ledger` loads that CSV into an empty ledger and refuses any
+other, so two histories can never be merged.
 
-### 19.3 Cost
+### 19.3 Why it moved
 
-Zero. Public repositories receive unlimited Actions minutes. All data sources
-are free tiers. Telegram and Gmail SMTP are free.
-
-### 19.4 Known operational limitation
-
-GitHub's scheduled triggers are low-priority and **silently dropped** under
-load. Observed cadence on 2026-08-26 against a requested 4-hour interval:
-02:43, 09:08, 11:27, 15:38, 19:59 IST. The heartbeat line makes gaps
-detectable; nothing retries them.
+Until 5 November 2026 GitHub Actions ran the schedule and kept the database in
+its cache. GitHub disables schedules after 60 days without a commit and
+deletes caches unused for 7 days. Both happened. This document used to say a
+lost cache "re-backfills automatically"; that is true of prices and false of
+trades.
 
 ---
 

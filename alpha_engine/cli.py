@@ -8,10 +8,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Annotated
+
 import typer
 from sqlalchemy import select
 
 import alpha_engine.database.repository  # noqa: F401 — ensure models registered
+from alpha_engine.core.display import format_price
 from alpha_engine.core.logging import get_logger
 from alpha_engine.database.engine import get_session_factory, init_db
 from alpha_engine.database.models import IngestionRun
@@ -175,9 +179,9 @@ def cmd_signals(
         for s in [*signals, *watchlist]:
             label = "LONG" if s.actionable else "WATCHLIST — not actionable"
             typer.echo(f"\n=== {s.symbol} — {label} (confidence {s.confidence:.0%}) ===")
-            typer.echo(f"  entry  {s.entry_price:,.4f}")
-            typer.echo(f"  stop   {s.stop_price:,.4f}")
-            typer.echo(f"  target {s.target_price:,.4f}  (R:R {s.risk_reward:.1f})")
+            typer.echo(f"  entry  {format_price(s.entry_price)}")
+            typer.echo(f"  stop   {format_price(s.stop_price)}")
+            typer.echo(f"  target {format_price(s.target_price)}  (R:R {s.risk_reward:.1f})")
             typer.echo(f"  size   ${s.position_size_usd:,.0f} ({s.position_fraction:.0%})")
             typer.echo(f"  hold   ~{s.expected_holding_bars} bars")
             for line in s.reasoning:
@@ -199,7 +203,7 @@ def cmd_paper_update() -> None:
         closed = trader.update(session)
         for t in closed:
             typer.echo(
-                f"closed #{t.id} {t.exit_reason:>6} @ {t.exit_price:,.4f} "
+                f"closed #{t.id} {t.exit_reason:>6} @ {format_price(t.exit_price)} "
                 f"pnl ${t.pnl_usd:,.2f}"
             )
         stats = trader.ledger_stats(session)
@@ -232,6 +236,11 @@ def cmd_run_cycle(
         f"signals={summary.n_signals} opened={summary.n_paper_opened} "
         f"closed={summary.n_paper_closed} notified={summary.notified}"
     )
+    # The cycle still ran on stored prices, but whatever schedules it must
+    # be able to tell that from a healthy run.
+    if ingestion is not None and not summary.ingested:
+        typer.echo("cycle: price download FAILED, stored prices were used", err=True)
+        raise typer.Exit(code=2)
 
 
 @app.command("report")
@@ -241,8 +250,6 @@ def cmd_report(
     email: bool = typer.Option(False, "--email", help="Also send the report by email"),
 ) -> None:
     """Write the detailed HTML research report, optionally emailing it."""
-    from pathlib import Path
-
     from alpha_engine.config import get_parameters
     from alpha_engine.dashboard.report import render_report
     from alpha_engine.notifications.email import EmailNotifier
@@ -616,9 +623,9 @@ def cmd_trades(
                 f"{sym:<8} {t.status:<8} "
                 f"{t.opened_at:%Y-%m-%d}  "
                 f"{(t.closed_at.strftime('%Y-%m-%d') if t.closed_at else '—'):<11} "
-                f"{t.entry_price:>11,.4f} "
-                f"{(t.exit_price if t.exit_price else 0):>11,.4f} "
-                f"{t.stop_price:>11,.4f} {t.quantity or 0:>10,.4f} "
+                f"{format_price(t.entry_price):>11} "
+                f"{format_price(t.exit_price or 0.0):>11} "
+                f"{format_price(t.stop_price):>11} {t.quantity or 0:>10,.4f} "
                 f"{t.fees_usd or 0:>7,.2f} {t.pnl_usd or 0:>+9,.2f} "
                 f"{r:>+6.2f} {t.bars_held:>5} {(t.exit_reason or ''):<8}"
             )
@@ -647,7 +654,7 @@ def cmd_trades(
             if abs(expected - stored) > 0.01:
                 problems.append(
                     f"  {sym}: stored P&L ${stored:,.2f} but "
-                    f"(exit {exit_px:,.4f} - entry {t.entry_price:,.4f}) x "
+                    f"(exit {format_price(exit_px)} - entry {format_price(t.entry_price)}) x "
                     f"{qty:,.4f} - fees ${fees:,.2f} = ${expected:,.2f}"
                 )
             if fees <= 0:
@@ -760,14 +767,14 @@ def cmd_journal(
             typer.echo(f"{r.ts:%Y-%m-%d %H:%M} UTC  {r.symbol}  —  {verdict}")
             typer.echo(f"{'-' * 78}")
             risk = r.entry_price - r.stop_price
-            typer.echo(f"  entry    {r.entry_price:>14,.4f}")
+            typer.echo(f"  entry    {format_price(r.entry_price):>14}")
             typer.echo(
-                f"  stop     {r.stop_price:>14,.4f}   "
-                f"(risk {risk:,.4f}/unit, "
+                f"  stop     {format_price(r.stop_price):>14}   "
+                f"(risk {format_price(risk)}/unit, "
                 f"{(risk / r.entry_price * 100) if r.entry_price else 0:.1f}% below entry)"
             )
             typer.echo(
-                f"  target   {r.target_price:>14,.4f}   (R:R {r.risk_reward:.1f})"
+                f"  target   {format_price(r.target_price):>14}   (R:R {r.risk_reward:.1f})"
             )
             typer.echo(
                 f"  size     {'$' + format(r.position_size_usd, ',.0f'):>14}   "
@@ -793,13 +800,13 @@ def cmd_journal(
                     t = match[0]
                     if t.status == "closed":
                         typer.echo(
-                            f"  OUTCOME: {t.exit_reason} at {t.exit_price:,.4f} "
+                            f"  OUTCOME: {t.exit_reason} at {format_price(t.exit_price)} "
                             f"after {t.bars_held} bars — "
                             f"P&L ${t.pnl_usd or 0:+,.2f} (fees ${t.fees_usd or 0:,.2f})"
                         )
                     elif t.status == "open":
                         typer.echo(
-                            f"  OUTCOME: still open, filled at {t.entry_price:,.4f} "
+                            f"  OUTCOME: still open, filled at {format_price(t.entry_price)} "
                             f"({t.bars_held} bars held)"
                         )
                     else:
@@ -833,3 +840,108 @@ def _as_utc(dt):
     from datetime import timezone as _tz
 
     return dt if dt.tzinfo else dt.replace(tzinfo=_tz.utc)
+
+
+# ---------------------------------------------------------------- running on your own machine
+
+
+@app.command("restore-ledger")
+def cmd_restore_ledger(
+    path: Annotated[Path, typer.Argument(help="A trade record made by `alpha backup`")],
+) -> None:
+    """Load a saved trade record into an empty ledger.
+
+    Safe to run twice: a ledger that already has trades is left alone.
+    """
+    from alpha_engine.signals.archive import LedgerNotEmptyError, restore_trades
+
+    init_db()
+    with get_session_factory()() as session:
+        try:
+            count = restore_trades(session, path)
+        except LedgerNotEmptyError as exc:
+            typer.echo(f"nothing restored: {exc}")
+            return
+        except (OSError, ValueError) as exc:
+            typer.echo(f"could not restore {path.name}: {exc}", err=True)
+            raise typer.Exit(code=1) from None
+    typer.echo(f"restored {count} trades from {path.name}")
+
+
+@app.command("backup")
+def cmd_backup(
+    directory: Annotated[Path, typer.Option("--dir", help="Folder to keep backups in")],
+    keep: int = typer.Option(14, min=1, help="How many daily database copies to keep"),
+    telegram: bool = typer.Option(
+        False, "--telegram", help="Also send the trade record to Telegram"
+    ),
+) -> None:
+    """Back up the database, and optionally send the trade record off-machine.
+
+    The local copy protects against a damaged database. Only the Telegram
+    copy protects against losing the machine itself.
+    """
+    from datetime import datetime, timezone
+
+    from alpha_engine.config import get_settings
+    from alpha_engine.notifications.telegram import TelegramNotifier
+    from alpha_engine.signals.archive import backup_database, export_trades
+
+    init_db()
+    database_copy = backup_database(get_settings().database_url, directory, keep)
+    today = datetime.now(timezone.utc).date().isoformat()
+    record = directory / f"paper-trades-{today}.csv"
+    with get_session_factory()() as session:
+        count = export_trades(session, record)
+    for old in sorted(directory.glob("paper-trades-*.csv"))[:-keep]:
+        old.unlink()
+    typer.echo(f"backed up {database_copy.name} and {count} trades")
+
+    if telegram:
+        sent = TelegramNotifier().send_document(
+            record, caption=f"Backup of all {count} paper trades. Keep this message."
+        )
+        typer.echo("trade record sent to Telegram" if sent else "trade record NOT sent")
+        if not sent:
+            raise typer.Exit(code=1)
+
+
+@app.command("notify")
+def cmd_notify(text: str = typer.Argument(..., help="Message to send")) -> None:
+    """Send one plain message to Telegram. Exit code 1 if it did not arrive."""
+    from alpha_engine.notifications.telegram import TelegramNotifier
+
+    if not TelegramNotifier().send(text):
+        typer.echo("message NOT sent", err=True)
+        raise typer.Exit(code=1)
+    typer.echo("message sent")
+
+
+@app.command("send-file")
+def cmd_send_file(
+    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    caption: str = typer.Option("", help="Text shown under the file"),
+) -> None:
+    """Send one file to Telegram. Exit code 1 if it did not arrive."""
+    from alpha_engine.notifications.telegram import TelegramNotifier
+
+    if not TelegramNotifier().send_document(path, caption=caption, silent=False):
+        typer.echo("file NOT sent", err=True)
+        raise typer.Exit(code=1)
+    typer.echo("file sent")
+
+
+@app.command("telegram-chats")
+def cmd_telegram_chats() -> None:
+    """List chats that recently messaged the bot, one `id<TAB>name` per line."""
+    import httpx
+
+    from alpha_engine.notifications.telegram import TelegramNotifier
+
+    try:
+        chats = TelegramNotifier().find_chats()
+    except httpx.HTTPError as exc:
+        typer.echo(f"Telegram refused: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    for chat_id, name in chats:
+        typer.echo(f"{chat_id}\t{name}")

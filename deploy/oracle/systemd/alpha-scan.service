@@ -1,0 +1,29 @@
+[Unit]
+Description=Alpha Engine: crypto scan (paper trades only, places no real orders)
+Wants=network-online.target
+After=network-online.target
+OnFailure=alpha-alert@%p.service
+
+[Service]
+Type=oneshot
+User=alpha-engine
+Group=alpha-engine
+WorkingDirectory=/var/lib/alpha-engine
+ExecStart=/bin/bash /opt/alpha-engine/app/deploy/oracle/job.sh scan
+TimeoutStartSec=45min
+
+# This machine also runs other work. Take spare capacity only, and be the
+# first thing the system stops if memory ever runs short.
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryMax=450M
+OOMScoreAdjust=800
+
+# The model can read its own program and settings and write its own data.
+# It cannot see or change anything else.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/alpha-engine

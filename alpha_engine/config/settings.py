@@ -69,6 +69,7 @@ class MarketDataParams(BaseModel):
     fetch_limit: int = Field(ge=1, le=1500)
     backfill_days: dict[str, int]
     requests_per_minute: int = Field(ge=1)
+    max_price_age_hours: float = Field(default=72.0, gt=0)
     retry: RetryParams
 
 

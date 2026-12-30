@@ -9,6 +9,8 @@ failures still allow scanning yesterday's data.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -91,6 +93,7 @@ class Pipeline:
             skips=trader.last_skips,
             open_marks=trader.open_position_marks(session),
         )
+        summary += self._price_warning(ingested, scan.regime.as_of)
         messages = [summary]
 
         # Signals and position events are always newsworthy.
@@ -136,3 +139,24 @@ class Pipeline:
         )
         log.info("cycle done: %s", summary.model_dump())
         return summary
+
+    # ------------------------------------------------------------------
+    def _price_warning(self, ingested: bool, newest_bar: datetime) -> str:
+        """A line for the message when this cycle used old prices, else "".
+
+        The cycle deliberately survives a failed download and scans what is
+        stored. That is right for one missed run and wrong if it goes on
+        quietly for weeks, so the message has to say it is happening.
+        """
+        lines: list[str] = []
+        if self._ingestion is not None and not ingested:
+            lines.append("WARNING: new prices could not be downloaded this time")
+        if newest_bar.tzinfo is None:
+            newest_bar = newest_bar.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - newest_bar
+        if age > timedelta(hours=self._params.market_data.max_price_age_hours):
+            lines.append(
+                f"WARNING: newest price is from {newest_bar:%d %b %Y}, "
+                f"so everything below is out of date"
+            )
+        return "".join(f"\n{line}" for line in lines)

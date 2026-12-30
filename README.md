@@ -7,7 +7,7 @@ favorable swing setups — with full backtesting and an auditable data pipeline.
 **Not a trading bot. Not financial advice.** The platform produces ranked
 research; decisions remain human.
 
-## Status — Phase 1+2 complete
+## Status
 
 | Phase | Module | Status |
 |-------|--------|--------|
@@ -18,8 +18,13 @@ research; decisions remain human.
 | 5 | Scoring engine + BTC regime filter | ✅ |
 | 6 | Signals + risk + paper-trading ledger | ✅ |
 | 7 | Full automation: Telegram alerts, cloud scheduler, HTML report | ✅ |
+| 8 | Live on its own machine: permanent trade record, backups, alarms | ✅ |
 
-## Quick start
+## Running it live
+
+See [docs/DEPLOYMENT_ORACLE.md](docs/DEPLOYMENT_ORACLE.md).
+
+## Quick start for development
 
 See [docs/SETUP.md](docs/SETUP.md) for machine setup from scratch.
 
@@ -62,6 +67,7 @@ alpha_engine/
   pipeline.py    the full automated cycle (alpha run-cycle)
   cli.py         command-line entry points
 config/settings.yaml   ALL tunable parameters
+deploy/                live machine: installer, schedule, pinned versions
 tests/                 pytest suite (no network required)
 docs/                  setup + architecture
 ```

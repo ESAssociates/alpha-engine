@@ -96,3 +96,45 @@ def test_report_states_small_sample_caveat(session, params) -> None:
     scan = ScoringEngine(p).scan(session, persist=False)
     html = render_report(session, scan, [], [], starting_capital=10_000.0)
     assert "too small to conclude" in html
+
+
+# ---------------------------------------------------------------- old prices must be announced
+
+
+class _Ingestion:
+    """Stands in for the download stage with a fixed outcome."""
+
+    def __init__(self, status: str) -> None:
+        self._status = status
+
+    def run(self, session):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(status=self._status)
+
+
+def _first_message(session, params, ingestion) -> str:
+    seed_bull(session)
+    notifier = CapturingNotifier()
+    p = make_scan_params(params)
+    p.market_data.max_price_age_hours = params.market_data.max_price_age_hours
+    Pipeline(ingestion=ingestion, notifier=notifier, params=p).run(session)
+    return notifier.messages[0]
+
+
+def test_failed_download_is_said_out_loud(session, params) -> None:
+    msg = _first_message(session, params, _Ingestion("failed"))
+    assert "WARNING: new prices could not be downloaded" in msg
+
+
+def test_successful_download_of_fresh_prices_adds_no_warning(session, params) -> None:
+    params.market_data.max_price_age_hours = 1e9          # synthetic bars are old
+    msg = _first_message(session, params, _Ingestion("success"))
+    assert "WARNING" not in msg
+
+
+def test_old_prices_are_dated_even_when_the_download_claims_success(session, params) -> None:
+    params.market_data.max_price_age_hours = 1.0
+    msg = _first_message(session, params, _Ingestion("success"))
+    assert "WARNING: newest price is from" in msg
+    assert "out of date" in msg

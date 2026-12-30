@@ -19,11 +19,21 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      # The exact versions the live machine uses, so a green check means
+      # "this works there", not "this works with whatever came out today".
       - name: Install
-        run: pip install -e ".[dev]"
+        run: |
+          pip install -r deploy/requirements.lock
+          pip install -e ".[dev]"
 
       - name: Lint
         run: ruff check alpha_engine tests
+
+      - name: Check the server scripts
+        run: |
+          cd deploy/oracle
+          shellcheck -x ./*.sh
+          systemd-analyze verify systemd/alpha-scan.timer systemd/alpha-weekly.timer || true
 
       - name: Type check (advisory)
         run: mypy alpha_engine || true

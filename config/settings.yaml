@@ -15,6 +15,10 @@ market_data:
     "4h": 365
   # Hard ceiling on API requests per minute (client-side throttle).
   requests_per_minute: 50
+  # Warn in the cycle message when the newest BTC daily bar opened longer
+  # ago than this. A healthy system is at most ~52h (a bar is stored only
+  # after it closes, plus up to one 4h scan interval).
+  max_price_age_hours: 72
   retry:
     max_attempts: 5
     backoff_base_seconds: 1.0

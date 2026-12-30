@@ -1,7 +1,11 @@
 # Model validation — does the composite score actually predict returns?
 #
-# Runs against the SAME cached database the live cycle uses, so the answer
-# reflects your real ingested history rather than a synthetic sample.
+# Downloads about two years of prices and studies them. It is far too heavy
+# for the small live machine, so it runs here, by hand, and shares nothing
+# with it: no trade record, no Telegram.
+#
+# Only coins that are in the universe TODAY are downloaded. Coins that have
+# since died are missing, which makes any result look slightly too good.
 #
 # Manual only. This is a research question you ask deliberately, not a
 # number you want appearing in your inbox every four hours.
@@ -32,19 +36,18 @@ jobs:
           cache: pip
 
       - name: Install
-        run: pip install -e .
+        run: |
+          pip install -r deploy/requirements.lock
+          pip install --no-deps -e .
 
-      - name: Restore market database
-        uses: actions/cache/restore@v4
-        with:
-          path: data
-          key: market-db-${{ github.run_id }}
-          restore-keys: market-db-
-
-      - name: Run validation
+      - name: Download prices
         run: |
           mkdir -p data
           alpha init-db
+          alpha ingest
+
+      - name: Run validation
+        run: |
           alpha validate --horizons "${{ inputs.horizons || '5,20,60' }}" \
             | tee validation-report.txt
 

@@ -13,6 +13,7 @@ from html import escape
 
 from sqlalchemy.orm import Session
 
+from alpha_engine.core.display import format_price
 from alpha_engine.reporting.performance import LedgerPerformance, compute_performance
 from alpha_engine.scoring.schemas import ScanResult
 from alpha_engine.signals.schemas import TradeSignal
@@ -56,7 +57,7 @@ def _signal_card(s: TradeSignal) -> str:
     reasons = "".join(f"<li>{escape(r)}</li>" for r in s.reasoning)
     return f"""<div class="{cls}"><strong>{title}</strong>
 <table><tr><th>entry</th><th>stop</th><th>target</th><th>R:R</th><th>size</th><th>hold</th></tr>
-<tr><td>{s.entry_price:,.4f}</td><td>{s.stop_price:,.4f}</td><td>{s.target_price:,.4f}</td>
+<tr><td>{format_price(s.entry_price)}</td><td>{format_price(s.stop_price)}</td><td>{format_price(s.target_price)}</td>
 <td>{s.risk_reward:.1f}</td><td>${s.position_size_usd:,.0f}</td>
 <td>~{s.expected_holding_bars} bars</td></tr></table>
 <ul style="margin:.4rem 0 0;font-size:.85rem">{reasons}</ul></div>"""
@@ -121,8 +122,8 @@ def _performance_section(perf: LedgerPerformance) -> str:
     open_tbl = ""
     if perf.open_trades:
         rows = "".join(
-            f"<tr><td>{escape(t.symbol)}</td><td>{t.entry_price:,.4f}</td>"
-            f"<td>{t.stop_price:,.4f}</td><td>{t.target_price:,.4f}</td>"
+            f"<tr><td>{escape(t.symbol)}</td><td>{format_price(t.entry_price)}</td>"
+            f"<td>{format_price(t.stop_price)}</td><td>{format_price(t.target_price)}</td>"
             f"<td>{t.bars_held}</td><td>{escape(t.regime_at_entry)}</td>"
             f"<td>{t.composite_at_entry:.0f}</td></tr>"
             for t in perf.open_trades

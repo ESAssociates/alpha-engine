@@ -67,3 +67,95 @@ def test_chunks_respect_limit_and_preserve_content() -> None:
 
 def test_chunks_short_text_single_chunk() -> None:
     assert _chunks("short", 100) == ["short"]
+
+
+# ---------------------------------------------------------------- talking to Telegram
+
+
+TOKEN = "123456:SECRET-token_value"
+
+
+def _fake_telegram(monkeypatch, handler):
+    """Route the notifier's httpx.post through ``handler`` instead of the internet."""
+    import httpx
+
+    seen: list[httpx.Request] = []
+
+    def post(url, timeout=None, **kwargs):
+        def record(request: httpx.Request) -> httpx.Response:
+            request.read()
+            seen.append(request)
+            return handler(request)
+
+        with httpx.Client(transport=httpx.MockTransport(record)) as client:
+            return client.post(url, **kwargs)
+
+    monkeypatch.setattr("alpha_engine.notifications.telegram.httpx.post", post)
+    return seen
+
+
+def test_a_refused_message_never_logs_the_bot_token(monkeypatch, caplog) -> None:
+    """httpx puts the full address in its error, and the token is in the address.
+
+    GitHub masks secrets in its logs. An ordinary server does not.
+    """
+    import logging
+
+    import httpx
+
+    _fake_telegram(monkeypatch, lambda r: httpx.Response(401, json={"ok": False}))
+    with caplog.at_level(logging.ERROR):
+        assert TelegramNotifier(token=TOKEN, chat_id="1").send("hi") is False
+    assert "401" in caplog.text
+    assert TOKEN not in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_a_file_is_sent_quietly_with_its_name_and_caption(monkeypatch, tmp_path) -> None:
+    import httpx
+
+    seen = _fake_telegram(monkeypatch, lambda r: httpx.Response(200, json={"ok": True}))
+    record = tmp_path / "paper-trades-2026-12-31.csv"
+    record.write_text("symbol,status\nBTC,closed\n", encoding="utf-8")
+
+    assert TelegramNotifier(token=TOKEN, chat_id="42").send_document(record, caption="Backup")
+    body = seen[0].content.decode()
+    assert seen[0].url.path.endswith("/sendDocument")
+    assert 'filename="paper-trades-2026-12-31.csv"' in body
+    assert "BTC,closed" in body
+    assert "Backup" in body
+    assert "true" in body                      # disable_notification
+
+
+def test_a_refused_file_reports_failure(monkeypatch, tmp_path) -> None:
+    import httpx
+
+    _fake_telegram(monkeypatch, lambda r: httpx.Response(400, json={"ok": False}))
+    record = tmp_path / "x.csv"
+    record.write_text("x", encoding="utf-8")
+    assert TelegramNotifier(token=TOKEN, chat_id="42").send_document(record) is False
+
+
+def test_the_chat_id_is_found_from_recent_messages(monkeypatch) -> None:
+    import httpx
+
+    updates = {"ok": True, "result": [
+        {"update_id": 1, "message": {"chat": {"id": -100123, "title": "Shubh.crypto"}}},
+        {"update_id": 2, "message": {"chat": {"id": -100123, "title": "Shubh.crypto"}}},
+        {"update_id": 3, "channel_post": {"chat": {"id": -200, "title": "Another"}}},
+        {"update_id": 4, "message": {"chat": {"id": 7, "first_name": "Shubham"}}},
+    ]}
+    _fake_telegram(monkeypatch, lambda r: httpx.Response(200, json=updates))
+    assert TelegramNotifier(token=TOKEN, chat_id="").find_chats() == [
+        ("-100123", "Shubh.crypto"), ("-200", "Another"), ("7", "Shubham"),
+    ]
+
+
+def test_a_wrong_token_is_reported_without_repeating_it(monkeypatch) -> None:
+    import httpx
+    import pytest
+
+    _fake_telegram(monkeypatch, lambda r: httpx.Response(401, json={"ok": False}))
+    with pytest.raises(httpx.HTTPError) as caught:
+        TelegramNotifier(token=TOKEN, chat_id="").find_chats()
+    assert "SECRET" not in str(caught.value)

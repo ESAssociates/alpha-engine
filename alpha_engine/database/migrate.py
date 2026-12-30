@@ -1,7 +1,7 @@
 """Additive schema migration for long-lived databases.
 
 ``create_all`` creates missing tables but never alters existing ones, so
-a database that has been accumulating in the Actions cache for weeks
+a database that has been accumulating on the live machine for weeks
 would break the moment a model gains a column. This module adds missing
 columns in place.
 

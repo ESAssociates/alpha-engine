@@ -1,0 +1,18 @@
+[Unit]
+Description=Alpha Engine: tell the owner that %i failed
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=alpha-engine
+Group=alpha-engine
+WorkingDirectory=/var/lib/alpha-engine
+ExecStart=/bin/bash /opt/alpha-engine/app/deploy/oracle/job.sh alert %i
+TimeoutStartSec=5min
+MemoryMax=300M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/alpha-engine

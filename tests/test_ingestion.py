@@ -80,3 +80,99 @@ def test_universe_deactivation(session, params) -> None:
 
     active = {a.symbol for a in get_active_assets(session)}
     assert active == {"BTC"}
+
+
+# ---------------------------------------------------------------- live trades must stay priced
+
+
+def _open_paper_trade(session, symbol: str, status: str = "open") -> None:
+    from alpha_engine.database.models import PaperTrade
+    from alpha_engine.database.repository import upsert_asset
+
+    asset = upsert_asset(session, symbol=symbol, name=symbol)
+    asset.is_active = False
+    session.add(PaperTrade(
+        asset_id=asset.id, status=status, opened_at=datetime.now(timezone.utc),
+        signal_price=1.0, entry_price=1.0, stop_price=0.9, target_price=1.2,
+        quantity=10.0, size_usd=10.0, regime_at_entry="bull",
+        composite_at_entry=80.0, confidence=0.7,
+    ))
+    session.commit()
+
+
+class ExchangeStillListsZro(FakeOHLCV):
+    """ZRO fell out of the universe but still trades on the exchange."""
+
+    def list_symbols(self, quote_currencies) -> list[str]:
+        return [*super().list_symbols(quote_currencies), f"ZRO/{quote_currencies[0]}"]
+
+
+def _bars_for(session, symbol: str) -> int:
+    from alpha_engine.database.models import Asset
+
+    return (
+        session.query(OHLCVBar).join(Asset, Asset.id == OHLCVBar.asset_id)
+        .filter(Asset.symbol == symbol).count()
+    )
+
+
+def test_a_coin_that_left_the_universe_is_still_priced_while_held(session, params) -> None:
+    """A crash is exactly when a coin fails the size filter AND hits its stop.
+
+    If pricing stopped there, the losing trade would stay open for ever and
+    the record would quietly omit the worst losses.
+    """
+    from alpha_engine.database.models import Asset
+
+    _open_paper_trade(session, "ZRO")
+    run = IngestionService(ExchangeStillListsZro(), FakeListings(), params=params).run(session)
+
+    assert run.status == "success"
+    assert _bars_for(session, "ZRO") > 0
+    # Priced, but not back on the buy list.
+    assert session.query(Asset).filter_by(symbol="ZRO").one().is_active is False
+
+
+def test_a_closed_trade_does_not_keep_a_dead_coin_alive(session, params) -> None:
+    _open_paper_trade(session, "ZRO", status="closed")
+    IngestionService(ExchangeStillListsZro(), FakeListings(), params=params).run(session)
+    assert _bars_for(session, "ZRO") == 0
+
+
+def test_a_held_coin_with_no_market_is_skipped_not_fatal(session, params) -> None:
+    _open_paper_trade(session, "ZRO")                 # FakeOHLCV does not list ZRO
+    run = IngestionService(FakeOHLCV(), FakeListings(), params=params).run(session)
+    assert run.status == "success"
+    assert run.assets_processed == 2
+
+
+# ---------------------------------------------------------------- a dead exchange is not a success
+
+
+class DeadExchange(FakeOHLCV):
+    def fetch_ohlcv(self, symbol, timeframe, since, limit) -> list[Candle]:
+        from alpha_engine.core.exceptions import ProviderError
+
+        raise ProviderError("connection refused")
+
+
+class HalfDeadExchange(FakeOHLCV):
+    def fetch_ohlcv(self, symbol, timeframe, since, limit) -> list[Candle]:
+        from alpha_engine.core.exceptions import ProviderError
+
+        if symbol.startswith("ETH"):
+            raise ProviderError("connection refused")
+        return super().fetch_ohlcv(symbol, timeframe, since, limit)
+
+
+def test_total_download_failure_is_reported_as_failure(session, params) -> None:
+    """It used to say 'success' with zero bars, and the model traded on old prices."""
+    run = IngestionService(DeadExchange(), FakeListings(), params=params).run(session)
+    assert run.status == "failed"
+    assert run.detail == "every price download failed"
+
+
+def test_one_coin_failing_is_still_a_success(session, params) -> None:
+    run = IngestionService(HalfDeadExchange(), FakeListings(), params=params).run(session)
+    assert run.status == "success"
+    assert run.quality_issues >= 1

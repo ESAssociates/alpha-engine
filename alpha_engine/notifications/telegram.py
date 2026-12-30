@@ -8,10 +8,14 @@ setup must never break the research cycle.
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import httpx
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from alpha_engine.config import get_settings
+from alpha_engine.core.display import format_price
 from alpha_engine.core.logging import get_logger
 from alpha_engine.notifications.policy import heartbeat_line
 from alpha_engine.scoring.schemas import RegimeState
@@ -21,6 +25,7 @@ log = get_logger(__name__)
 
 _API = "https://api.telegram.org"
 _MAX_LEN = 4000  # Telegram hard limit is 4096; margin for safety
+_MAX_CAPTION = 1024  # Telegram's own limit for a file caption
 
 
 # ---------------------------------------------------------------- formatting
@@ -42,9 +47,9 @@ def format_signal(signal: TradeSignal, declined_reason: str = "") -> str:
         header = f"{signal.symbol} — LONG  (confidence {signal.confidence:.0%})"
     lines = [
         header,
-        f"entry   {signal.entry_price:,.4f}",
-        f"stop    {signal.stop_price:,.4f}",
-        f"target  {signal.target_price:,.4f}  (R:R {signal.risk_reward:.1f})",
+        f"entry   {format_price(signal.entry_price)}",
+        f"stop    {format_price(signal.stop_price)}",
+        f"target  {format_price(signal.target_price)}  (R:R {signal.risk_reward:.1f})",
         f"size    ${signal.position_size_usd:,.0f} ({signal.position_fraction:.0%} of capital)",
         f"hold    ~{signal.expected_holding_bars} bars",
         "why:",
@@ -71,8 +76,8 @@ def format_position_event(trade, session) -> str:
     return "\n".join(
         [
             f"CLOSED {symbol} — {verdict} ({trade.exit_reason})",
-            f"entry  {trade.entry_price:,.6f}",
-            f"exit   {(trade.exit_price or 0):,.6f}",
+            f"entry  {format_price(trade.entry_price)}",
+            f"exit   {format_price(trade.exit_price)}",
             f"pnl    ${pnl:,.2f}  ({r_mult:+.2f}R)",
             f"fees   ${trade.fees_usd or 0:,.2f}",
             f"held   {trade.bars_held} bars",
@@ -174,28 +179,87 @@ class TelegramNotifier:
         if not self.enabled:
             log.info("telegram not configured; message skipped")
             return False
-
-        @retry(
-            retry=retry_if_exception_type(httpx.TransportError),
-            stop=stop_after_attempt(3),
-            wait=wait_exponential(multiplier=1, max=10),
-            reraise=True,
-        )
-        def _post(chunk: str) -> None:
-            resp = httpx.post(
-                f"{_API}/bot{self._token}/sendMessage",
-                data={"chat_id": self._chat_id, "text": chunk},
-                timeout=15.0,
-            )
-            resp.raise_for_status()
-
         try:
             for chunk in _chunks(text, _MAX_LEN):
-                _post(chunk)
+                self._post("sendMessage", data={"chat_id": self._chat_id, "text": chunk})
             return True
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-            log.error("telegram send failed: %s", exc)
+            log.error("telegram send failed: %s", self._redact(exc))
             return False
+
+    def send_document(self, path: Path, caption: str = "", silent: bool = True) -> bool:
+        """Send a file to the chat. Returns True on success, False otherwise.
+
+        Used to keep a copy of the trade record somewhere that does not
+        depend on the machine the model runs on. Silent by default: a
+        backup is worth having, not worth a buzz.
+        """
+        if not self.enabled:
+            log.info("telegram not configured; file not sent")
+            return False
+        content = path.read_bytes()
+        try:
+            self._post(
+                "sendDocument",
+                data={
+                    "chat_id": self._chat_id,
+                    "caption": caption[:_MAX_CAPTION],
+                    "disable_notification": "true" if silent else "false",
+                },
+                files={"document": (path.name, content)},
+            )
+            return True
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            log.error("telegram file send failed: %s", self._redact(exc))
+            return False
+
+    def find_chats(self) -> list[tuple[str, str]]:
+        """Chats that recently messaged the bot, as (chat id, name).
+
+        Saves the owner from hunting for a numeric id: post anything in the
+        group, and the id is in the bot's recent updates.
+
+        Raises:
+            httpx.HTTPError: With the token removed, if Telegram refuses.
+        """
+        try:
+            payload = self._post("getUpdates", data={}).json()
+        except httpx.HTTPStatusError as exc:
+            raise httpx.HTTPError(f"it answered {exc.response.status_code}") from None
+        except httpx.HTTPError as exc:
+            raise httpx.HTTPError(self._redact(exc)) from None
+        chats: dict[str, str] = {}
+        for update in payload.get("result", []):
+            for body in update.values():
+                chat = body.get("chat") if isinstance(body, dict) else None
+                if isinstance(chat, dict) and "id" in chat:
+                    name = chat.get("title") or chat.get("first_name") or "private chat"
+                    chats[str(chat["id"])] = str(name)
+        return list(chats.items())
+
+    # ------------------------------------------------------------------
+    @retry(
+        retry=retry_if_exception_type(httpx.TransportError),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, max=10),
+        reraise=True,
+    )
+    def _post(self, method: str, **kwargs: Any) -> httpx.Response:
+        """Call one Bot API method, retrying only on connection trouble."""
+        resp = httpx.post(f"{_API}/bot{self._token}/{method}", timeout=30.0, **kwargs)
+        resp.raise_for_status()
+        return resp
+
+    def _redact(self, exc: Exception) -> str:
+        """The error text without the bot token.
+
+        Telegram puts the token in the web address, and httpx puts the web
+        address in its error messages. GitHub masks secrets in its logs; a
+        normal server does not, so anyone reading the log could take over
+        the bot.
+        """
+        text = str(exc)
+        return text.replace(self._token, "***") if self._token else text
 
     def send_many(self, messages: list[str]) -> int:
         """Send messages in order; returns how many succeeded."""

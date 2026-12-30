@@ -40,6 +40,43 @@ comfortable:**
 
 ---
 
+## Outage and live record — 2026-12-30
+
+**What happened.** The last scan ran on 5 November. GitHub then paused the schedule after 60 days without a commit, then deleted the
+cache that held the database. All 30 trades were recovered from the log of the
+last run; the detailed journal of 1,035 declined signals was not.
+
+**Found while recovering, now fixed:**
+
+| Problem | Effect | Fix |
+|---------|--------|-----|
+| Prices were fetched only for coins in the current universe | A coin that crashed out of the universe while held was never priced again, so its losing trade never closed | Held coins are always priced |
+| "Every download failed" was recorded as success | The model could trade on old prices without saying so | Recorded as failure, and announced |
+| Errors from Telegram contained the bot token | Hidden by GitHub, plain text in an ordinary log | Removed from all messages |
+| Prices shown with four decimals | PEPE's entry, stop and target all read 0.0000 | Four significant digits |
+| The trade record existed in one place | Lost with the cache | Daily backups, weekly copy off the machine |
+
+**The live record so far.** Five trades were unfinished when the model
+stopped. Replayed through the same code on Kraken prices, all five hit their
+stops by 14 November.
+
+| Period | Closed | Wins | Result |
+|--------|--------|------|--------|
+| 20 Aug to 29 Sep | 12 | 10 | +$1,681.79 |
+| 30 Sep to 3 Nov | 12 | 1 | -$856.27 |
+| Unfinished, resolved afterwards | 5 | 0 | -$500.31 |
+| **All** | **29** | **11 (38%)** | **+$325.21, +0.08R per trade** |
+
+The gains came while Bitcoin rose from 64,700 to 86,600; the losses came after
+it turned. That is what following the market looks like, not what choosing
+well looks like, and it agrees with the backtest finding that selection is not
+statistically established. Five trades held during a fall are close to one
+bet, so 29 trades are far fewer than 29 independent observations.
+
+This is also the first data the research never saw. Prices from 30 August
+onward were not used in any of the eight validation runs, so the frozen
+parameters can now be tested once, honestly, on that period.
+
 ## Empirical verdict — 2026-08-30
 
 `alpha validate` was run against 749 dates × 144 assets of real ingested
