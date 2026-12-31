@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 
 from alpha_engine.config.settings import DisplayParams
-from alpha_engine.core.display import format_price, format_time
+from alpha_engine.core.display import format_dollars, format_on_tick, format_price, format_time
 from tests.test_paper import make_signal
 
 
@@ -24,6 +25,27 @@ from tests.test_paper import make_signal
 ])
 def test_price_formatting(value, shown) -> None:
     assert format_price(value) == shown
+
+
+@pytest.mark.parametrize(("value", "tick", "shown"), [
+    (48_090.4321, "0.10", "48,090.4"),        # written 0.10, but the step is one tenth
+    (48_090.46, "0.10", "48,090.5"),          # to the nearest, in both directions
+    (0.710134, "0.0001", "0.7101"),
+    (0.00575311, "0.0000001", "0.0057531"),
+    (3.26, "0.25", "3.25"),                   # steps need not be tenths
+    (1_234.0, "1", "1,234"),
+    (1_234.0, "10", "1,230"),
+])
+def test_prices_are_rounded_to_what_the_exchange_accepts(value, tick, shown) -> None:
+    """Between two steps an order is refused, and a stop that is refused protects nobody."""
+    assert format_on_tick(value, Decimal(tick)) == shown
+
+
+@pytest.mark.parametrize(("value", "shown"), [
+    (12.3, "+$12.30"), (-1_234.5, "-$1,234.50"), (0.0, "+$0.00"),
+])
+def test_profits_and_losses_carry_their_sign(value, shown) -> None:
+    assert format_dollars(value) == shown
 
 
 def test_a_cheap_coin_gets_a_usable_signal_card() -> None:

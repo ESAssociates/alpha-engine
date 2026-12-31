@@ -210,6 +210,7 @@ class RegimeParams(BaseModel):
 class SignalParams(BaseModel):
     """Signal qualification and trade-card construction."""
 
+    warning: str = ""
     top_n: int = Field(ge=1)
     min_composite: dict[str, float]
     atr_period: int = Field(ge=2)
@@ -253,6 +254,29 @@ class ShortParams(BaseModel):
         if missing:
             raise ValueError(f"missing regime keys: {missing}")
         return v
+
+
+class BinanceParams(BaseModel):
+    """Binance's own prices, shown with every recommendation. Read only.
+
+    Uses public addresses that need no account and no key, so nothing here can
+    see or touch anybody's money.
+    """
+
+    enabled: bool = False
+    spot_url: str = "https://data-api.binance.vision"
+    futures_url: str = "https://fapi.binance.com"
+    quote: str = "USDT"
+    timeout_seconds: float = Field(default=10.0, gt=0)
+    unit_prefixes: dict[str, int] = Field(
+        default_factory=lambda: {
+            "1000": 1_000, "10000": 10_000, "1000000": 1_000_000, "1M": 1_000_000,
+        }
+    )
+    max_price_gap: float = Field(default=0.05, gt=0, lt=1)
+    default_funding_hours: float = Field(default=8.0, gt=0)
+    maintenance_margin: float = Field(default=0.05, gt=0, lt=1)
+    stop_buffer: float = Field(default=1.5, ge=1.1)
 
 
 class LiquidityGateParams(BaseModel):
@@ -324,6 +348,7 @@ class Parameters(BaseModel):
     regime: RegimeParams
     signals: SignalParams
     shorts: ShortParams = Field(default_factory=ShortParams)
+    binance: BinanceParams = Field(default_factory=BinanceParams)
     liquidity_gate: LiquidityGateParams
     concentration: ConcentrationParams
     data_gate: DataGateParams

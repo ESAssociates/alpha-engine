@@ -29,7 +29,7 @@ from alpha_engine.signals.generator import SignalGenerator
 from alpha_engine.signals.paper import PaperTrader
 from alpha_engine.signals.rules import side_score
 from alpha_engine.signals.schemas import TradeSignal
-from tests.test_paper import T0, add_bars, make_signal, seed
+from tests.test_paper import T0, add_bars, earned, make_signal, open_trade, seed
 from tests.test_pipeline import CapturingNotifier
 from tests.test_scoring import make_scan_params, seed_asset
 
@@ -130,7 +130,7 @@ def test_an_open_short_is_worth_more_when_the_price_is_lower(session, free) -> N
     free.open_from_signals(session, [make_short()])
     add_bars(session, "AAA", [(100, 101, 99, 100), (100, 101, 93, 94)])
     free.update(session)
-    assert free.open_position_marks(session) == [("AAA", pytest.approx(60.0))]
+    assert earned(free, session) == [("AAA", pytest.approx(60.0))]
     assert free.ledger_stats(session, Side.SHORT)["unrealized_pnl_usd"] == pytest.approx(60.0)
 
 
@@ -319,11 +319,12 @@ def test_the_short_line_leaves_out_what_does_not_exist_yet() -> None:
         opened=1, closed=2,
         stats={"open": 1.0, "closed": 4.0, "win_rate": 0.25, "total_pnl_usd": -120.1,
                "marked_positions": 1.0, "unrealized_pnl_usd": 35.2},
-        marks=[("CHZ", 35.2)],
+        trades=[open_trade("CHZ", 35.2)],
     ))
     assert "4 closed, win rate 25%, realized $-120.10, open ones now $35.20" in full
     assert "this time: 1 new, 2 closed" in full
-    assert "short on: CHZ +35.20" in full
+    assert "short on:\n  CHZ: entry 100.0000, now 101.0000" in full
+    assert full.endswith("so far +$35.20")
 
 
 def test_the_message_says_in_words_why_nothing_is_bought(session, params) -> None:
@@ -337,7 +338,9 @@ def test_the_message_says_in_words_why_nothing_is_bought(session, params) -> Non
     assert "Buying can start again once it closes above that average." in text
     assert summary.n_signals == summary.n_paper_opened == 0       # these count buys only
     assert summary.n_shorts_opened == 2
-    assert "shorts (paper test only): 0 open, 2 waiting to start, 0 closed" in text
+    names = [m.split("\n")[0].split()[-1] for m in notifier.messages[1:3]]
+    assert (f"shorts (paper test only): 0 open, 2 waiting to start ({', '.join(names)}), 0 closed"
+            in text)
 
 
 def test_why_no_buys_names_the_best_coin_and_the_score_it_needed(session, params) -> None:

@@ -18,7 +18,7 @@ from alpha_engine.database.models import Asset
 from alpha_engine.database.repository import upsert_asset, upsert_bars
 from alpha_engine.market_data.schemas import Candle
 from alpha_engine.signals.paper import PaperTrader, next_start
-from alpha_engine.signals.schemas import TradeSignal
+from alpha_engine.signals.schemas import OpenTrade, TradeSignal
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -51,6 +51,16 @@ def seed(session, *symbols: str) -> None:
     for s in symbols:
         upsert_asset(session, symbol=s, name=s)
     session.commit()
+
+
+def earned(trader: PaperTrader, session) -> list[tuple[str, float]]:
+    """What each open trade has made so far."""
+    return [(t.symbol, t.pnl_usd) for t in trader.open_trades(session)]
+
+
+def open_trade(symbol: str, pnl: float, **changes) -> OpenTrade:
+    return OpenTrade(symbol=symbol, entry=100.0, now=101.0, stop=90.0, target=120.0,
+                     pnl_usd=pnl, **changes)
 
 
 @pytest.fixture()
@@ -545,7 +555,7 @@ def test_message_truncates_a_long_skip_list() -> None:
                 "total_pnl_usd": 0.0, "total_fees_usd": 0.0},
         skips=[(f"S{i}", "full") for i in range(5)],
     )
-    assert "+2 more" in msg
+    assert "not opened: S0 (full); S1 (full); S2 (full) +2 more" in msg
 
 
 # ---------------------------------------------------------------- audit command
@@ -674,7 +684,7 @@ def test_open_positions_are_named_with_their_marks(session, params) -> None:
     ])
     session.commit()
 
-    marks = trader.open_position_marks(session)
+    marks = earned(trader, session)
     assert len(marks) == 1
     symbol, pnl = marks[0]
     assert symbol == "MRK"
@@ -693,7 +703,7 @@ def test_marks_and_total_agree(session, params) -> None:
     session.commit()
 
     stats = trader.ledger_stats(session)
-    marks = trader.open_position_marks(session)
+    marks = earned(trader, session)
     assert sum(p for _, p in marks) == pytest.approx(stats["unrealized_pnl_usd"])
 
 
@@ -708,12 +718,16 @@ def test_summary_lists_the_open_symbols() -> None:
         ledger={"open": 2.0, "closed": 6.0, "win_rate": 0.83,
                 "total_pnl_usd": 904.45, "total_fees_usd": 4.78,
                 "unrealized_pnl_usd": 82.01, "marked_positions": 2.0},
-        open_marks=[("BTC", 145.20), ("HYPE", -63.19)],
+        holding=[open_trade("BTC", 145.20), open_trade("HYPE", -63.19, note="no contract")],
     )
-    assert "holding: BTC +145.20, HYPE -63.19" in msg
+    levels = "entry 100.0000, now 101.0000, stop 90.0000, target 120.0000"
+    assert (
+        f"holding:\n  BTC: {levels}, so far +$145.20\n"
+        f"  HYPE: {levels}, so far -$63.19 (no contract)"
+    ) in msg
 
 
-def test_summary_truncates_a_long_holdings_list() -> None:
+def test_summary_lists_every_open_trade() -> None:
     from alpha_engine.notifications.telegram import format_cycle_summary
     from alpha_engine.scoring.schemas import Regime, RegimeState
 
@@ -723,9 +737,9 @@ def test_summary_truncates_a_long_holdings_list() -> None:
         n_scored=10, n_signals=0, n_opened=0, n_closed=0,
         ledger={"open": 8.0, "closed": 0.0, "win_rate": 0.0,
                 "total_pnl_usd": 0.0, "total_fees_usd": 0.0},
-        open_marks=[(f"S{i}", 1.0) for i in range(8)],
+        holding=[open_trade(f"S{i}", 1.0) for i in range(8)],
     )
-    assert "+2 more" in msg
+    assert msg.count("so far +$1.00") == 8
 
 
 def test_declined_signal_card_says_no_position_exists() -> None:
@@ -1037,15 +1051,15 @@ def test_open_trades_are_valued_at_the_price_now(session, frictionless, params) 
     frictionless.open_from_signals(session, [make_signal()])
     add_bars(session, "AAA", [(100, 101, 99, 100)])
     frictionless.update(session)
-    assert frictionless.open_position_marks(session) == [("AAA", pytest.approx(0.0))]
+    assert earned(frictionless, session) == [("AAA", pytest.approx(0.0))]
 
     p = params.model_copy(deep=True)
     p.backtest.fee_bps_per_side = p.backtest.slippage_bps = 0.0
     now = PaperTrader(p, today={"AAA": _day(2, 100, 108, 99, 107)})
-    assert now.open_position_marks(session) == [("AAA", pytest.approx(70.0))]     # 10 units
+    assert earned(now, session) == [("AAA", pytest.approx(70.0))]     # 10 units
     # An older candle than the stored close is not "now".
     stale = PaperTrader(p, today={"AAA": _day(0, 50, 51, 49, 50)})
-    assert stale.open_position_marks(session) == [("AAA", pytest.approx(0.0))]
+    assert earned(stale, session) == [("AAA", pytest.approx(0.0))]
 
 
 @pytest.mark.parametrize(("signalled", "starts"), [

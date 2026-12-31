@@ -146,6 +146,8 @@ regime:
   sma_slow: 200
 
 signals:
+  # Printed on every buy card.
+  warning: "Paper test only. Do not copy it with real money. Tested on prices from September to December 2026, this buying rule lost money: 48 trades, only 23% of them winners."
   # At most this many signals per scan (the very best setups only).
   top_n: 5
   # Minimum composite score to qualify, PER REGIME. The bear threshold
@@ -206,6 +208,36 @@ shorts:
   # The short score reverses every factor except these. A coin that is easy
   # to trade is better for a short too, so liquidity keeps its direction.
   shared_factors: ["liquidity"]
+
+binance:
+  # The owner trades on Binance, so every recommendation is given twice: for
+  # spot and for futures, each at Binance's own price. Shorts are only offered
+  # on coins that have a Binance futures contract.
+  #
+  # Only public prices are read. No account, no key, no orders.
+  enabled: true
+  spot_url: "https://data-api.binance.vision"
+  futures_url: "https://fapi.binance.com"
+  # The currency that both markets are priced in.
+  quote: "USDT"
+  timeout_seconds: 10
+  # Very cheap coins are traded in bundles: one "1000PEPE" is 1,000 PEPE.
+  unit_prefixes:
+    "1000": 1000
+    "10000": 10000
+    "1000000": 1000000
+    "1M": 1000000
+  # Two coins can share a name. If Binance's price is further than this from
+  # the price on the scanned exchange, it is taken for a different coin.
+  max_price_gap: 0.05
+  # Binance lists the contracts that differ from this.
+  default_funding_hours: 8
+  # For the leverage line on a futures card. Binance closes a trade by force
+  # once its money falls to the maintenance margin. Small trades are charged
+  # about 0.4% to 2.5%; assuming 5% errs on the safe side.
+  maintenance_margin: 0.05
+  # The forced close must be at least this many times as far away as the stop.
+  stop_buffer: 1.5
 
 liquidity_gate:
   # Two DIFFERENT liquidity questions, answered with different data:

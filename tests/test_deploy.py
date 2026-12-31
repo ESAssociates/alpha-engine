@@ -70,6 +70,20 @@ def test_jobs_exist_and_cannot_crowd_out_other_work(service: str) -> None:
     assert _unit(service)["Unit"]["OnFailure"].startswith("alpha-alert@")
 
 
+def test_every_word_in_the_help_text_does_something() -> None:
+    """And every word that passes straight to the program is one it knows."""
+    from alpha_engine.cli import app
+
+    script = (ORACLE / "alpha-engine.sh").read_text(encoding="utf-8")
+    offered = set(re.findall(r"^sudo alpha-engine ([a-z]+)", script, re.M)) | {"on"}
+    branches = re.findall(r"^([a-z][a-z |]*?)\)", script[script.index('case "$word"'):], re.M)
+    handled = {word for branch in branches for word in branch.split(" | ")}
+    assert offered <= handled
+    passed_on = re.search(r"^([a-z |]+)\) as_model \"\$word\"", script, re.M).group(1).split(" | ")
+    assert {"trades", "journal", "binance"} == set(passed_on)
+    assert set(passed_on) <= {command.name for command in app.registered_commands}
+
+
 def test_missed_runs_are_caught_up_after_a_restart() -> None:
     for timer in ("alpha-scan.timer", "alpha-weekly.timer"):
         assert _unit(timer)["Timer"]["Persistent"] == "true"

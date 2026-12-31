@@ -59,3 +59,16 @@ class TradeSignal(BaseModel):
             )
             raise ValueError(f"{self.side.value} signal requires {order}")
         return self
+
+
+class OpenTrade(BaseModel):
+    """A paper trade that is running, valued at the newest price."""
+
+    symbol: str
+    entry: float
+    now: float
+    stop: float
+    target: float
+    pnl_usd: float
+    #: Something the reader should know about it.
+    note: str = ""

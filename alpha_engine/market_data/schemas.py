@@ -7,9 +7,10 @@ module boundaries.
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Candle(BaseModel):
@@ -41,6 +42,43 @@ class CoinListing(BaseModel):
     daily_volume_usd: float = Field(ge=0)
     is_stablecoin: bool = False
     is_wrapped: bool = False
+
+
+class Listing(BaseModel):
+    """One coin on one Binance market, at its price now."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    symbol: str
+    """Its name there, for example "ETHUSDT" or "1000PEPEUSDT"."""
+    units: int = Field(default=1, ge=1)
+    """Coins the price is for: 1,000 for "1000PEPEUSDT"."""
+    price: float = Field(gt=0)
+
+
+class FuturesContract(Listing):
+    """A futures contract without an end date, so it can be held like a coin."""
+
+    tick: Decimal = Field(gt=0)
+    """Smallest step in its price. Orders at a price in between are refused."""
+    min_order_usd: float = Field(gt=0)
+    funding_rate: float
+    """Paid by buyers to short sellers each time. Below zero, the other way."""
+    funding_hours: float = Field(gt=0)
+    ends_at: datetime
+    """Far in the future, unless Binance is about to remove the contract."""
+
+
+class BinanceMarket(BaseModel):
+    """What Binance offered when it was last asked, by coin.
+
+    None means that half could not be read, which is not the same as empty.
+    """
+
+    spot: dict[str, Listing] | None = None
+    futures: dict[str, FuturesContract] | None = None
+    spot_problem: str = ""
+    futures_problem: str = ""
 
 
 class IssueSeverity(str, Enum):

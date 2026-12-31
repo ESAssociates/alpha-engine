@@ -124,6 +124,47 @@ before the trade began. Those are separated with the 4-hour candles, which added
 up exactly to the daily candle on all 474 real coin-days checked. All 111
 replayed trades were recomputed by separate code without a difference.
 
+### Recommendations for Binance, spot and futures
+
+The owner trades on Binance and asked for spot and futures separately. Each
+recommendation is now given twice, at Binance's own prices. This changes how a
+trade is shown, not how it is found, and it adds no evidence for any of them:
+the buy rule still lost money on unseen prices, and shorting is still a test. So
+buy cards now carry a warning as well.
+
+**One rule did change.** A short needs a futures contract, so coins without one
+on Binance are skipped before the five places are given out. Nobody can say from
+here which contracts existed on which past day, so the question asked was more
+general: does the short result survive losing coins at random?
+
+| Coins kept | Shorts | Per short | Worst of 150 draws |
+|---|---|---|---|
+| All 95 | 95 | +0.30R | |
+| 90% | 89 | +0.28R | +0.16R |
+| 80% | 80 | +0.28R | +0.13R |
+| 50% | 52 | +0.26R | -0.04R |
+
+It does. All draws come from the same falling market, so this shows only that
+the result does not hang on a few coins.
+
+**The record is undisturbed.** The live code was replayed over 410 days with
+Binance's prices set up to 0.4% away from Kraken's. All 111 paper trades were
+identical to those without Binance. The numbers on all 111 cards were read back
+by separate code: every stop and target was on the right side and at the right
+distance.
+
+**What is not known.**
+
+- Binance could not be reached from where this was built. The reader follows
+  Binance's documentation and has not yet met the real service. `alpha binance`
+  is the check, to be run on the live machine.
+- The paper record assumes that a short pays 0.03% a day in funding. The real
+  rate is now shown on the card but not charged to the record. When it is much
+  higher, the record is too kind.
+- A long on futures pays funding that the record of buys does not include.
+- Binance's real maintenance margin needs a login to read, so the leverage
+  warning assumes 5%.
+
 ## Outage and live record — 2026-12-30
 
 **What happened.** The last scan ran on 5 November. GitHub then paused the schedule after 60 days without a commit, then deleted the

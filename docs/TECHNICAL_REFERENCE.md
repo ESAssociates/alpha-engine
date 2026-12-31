@@ -97,6 +97,7 @@ alpha-engine/
 │   │   ├── base.py         (45)   Provider interfaces (ABC)
 │   │   ├── ccxt_provider.py (111)  Exchange OHLCV via CCXT
 │   │   ├── coingecko_provider.py (99) Market metadata
+│   │   ├── binance.py     (200)   Binance's spot and futures prices, read only
 │   │   ├── schemas.py      (60)   Candle, CoinListing, QualityIssue
 │   │   ├── quality.py     (190)   Six validators
 │   │   ├── peg_screen.py   (61)   Behavioural pegged-asset detection
@@ -117,7 +118,8 @@ alpha-engine/
 │   │   ├── rules.py        (95)   Which coins qualify, and stop/target levels
 │   │   ├── generator.py   (281)   Trade card construction
 │   │   ├── paper.py       (269)   Simulated ledger
-│   │   └── schemas.py      (45)   TradeSignal
+│   │   ├── venues.py      (210)   The same trade on Binance spot and futures
+│   │   └── schemas.py      (75)   TradeSignal, OpenTrade
 │   ├── risk/
 │   │   ├── sizing.py       (69)   Position sizing, portfolio caps
 │   │   ├── liquidity_gate.py (68) Capacity constraints
@@ -131,6 +133,8 @@ alpha-engine/
 │   │   └── data.py         (33)   Bar loading
 │   ├── notifications/
 │   │   ├── telegram.py    (174)   Message formatting and delivery
+│   │   ├── cards.py       (145)   Chooses the right card for a signal or trade
+│   │   ├── binance_card.py (140)  One recommendation, for spot and for futures
 │   │   ├── email.py        (78)   SMTP delivery
 │   │   └── policy.py       (87)   When to speak, when to stay quiet
 │   ├── research/
@@ -346,6 +350,29 @@ its opening price is what a waiting trade starts at (§12.1).
 
 A full download takes minutes. `refresh_today` therefore asks the exchange
 again for the few coins about to be recommended, so their price is seconds old.
+
+### 5.4c Binance — `market_data/binance.py`
+
+The scan runs on Kraken, where the tested history comes from. The owner trades
+on Binance, so once per cycle `BinanceReader.read()` also asks Binance what it
+offers. It uses public addresses only: no account, no key, no orders.
+
+| Address | What is taken from it |
+|---------|-----------------------|
+| `data-api.binance.vision/api/v3/ticker/price` | Spot price of every coin that is trading |
+| `fapi.binance.com/fapi/v1/exchangeInfo` | Futures contracts, price step, smallest order, end date |
+| `fapi.binance.com/fapi/v1/fundingInfo` | Hours between funding payments, where not 8 |
+| `fapi.binance.com/fapi/v1/premiumIndex` | Price now and funding rate |
+
+- Only contracts without an end date, priced in USDT and trading now. Contracts
+  on shares and metals are left out.
+- Very cheap coins trade in bundles. `1000PEPEUSDT` is listed as PEPE with
+  `units = 1000`.
+- The smallest order is the first whole step that meets both the minimum value
+  and the minimum quantity.
+- Spot and futures can fail separately. A failure becomes a sentence in the
+  message, never an exception. Silence is tried again with growing pauses; a
+  refusal is not, because repeating it is how a computer gets blocked.
 
 ### 5.5 Ingestion orchestration
 
@@ -673,6 +700,49 @@ away. A signal is refused, and journalled with the reason, when:
 
 Runs without a download (`--skip-ingest`, `alpha signals`) have no live price.
 Their trades wait for the next daily open, and their cards say so.
+
+### 10.2e The same trade on Binance — `signals/venues.py`
+
+`binance_offer(market, signal, params)` answers twice, for spot and for futures.
+Each answer is a trade, a reason why there is none, or a reason why nobody knows.
+
+| | Spot | Futures |
+|---|---|---|
+| Buy signal | Buy the coin | Long |
+| Short signal | No trade: spot can only be bought | Short |
+
+Entry is that market's own price. Stop and target keep the distances of the
+signal. Futures prices are rounded to the contract's step, because Binance
+refuses anything in between.
+
+**When a trade is refused there.** The coin is not listed; its price differs
+from the scanned one by more than `binance.max_price_gap`, so it may be another
+coin with the same name; or Binance will remove the contract before the longest
+possible holding time is over (`deliveryDate`).
+
+**Shorts need a contract.** `short_problem` is passed to the signal generator,
+which skips such coins before the five places are given out, and the message
+names them. When Binance cannot be read nothing is skipped: unknown is not the
+same as impossible. Buys are never held back, so the buy record stays the record
+of the buy rule.
+
+**What a futures card adds.**
+
+```
+funding a day    = rate × 24 / hours between payments
+                   above zero, buyers pay and short sellers receive
+money needed     = smallest order / share of the money used by this trade
+leverage limit   = floor( 1 / (stop_buffer × stop distance + maintenance_margin) )
+```
+
+The leverage limit is the point above which Binance might close the trade by
+force before its stop is reached. It is a warning, not a suggestion: the sizing
+never needs more than 1x. A test checks it against the formula in Binance's help
+pages for stops from 1% to 60% away.
+
+The paper record does not use Binance's prices. Its stops are judged by Kraken's
+candles, so its entries must come from Kraken too. One signal makes one paper
+trade, whichever market a person would choose.
 
 ### 10.3 Watchlist — near-miss publication
 
@@ -1022,13 +1092,16 @@ per day.
 |---------|------|
 | Buy signals | Always send — rare and consequential |
 | Shorts | Once, when opened. Labelled as a paper test, with `shorts.warning` on top. Refusals are in the journal only |
-| Paper trade started | Once, with the final entry, stop and target |
+| Paper trade started | Once, for trades that had to wait for the next open |
 | Position closes | Always send |
 | Watchlist cards | Send when the symbol **set** changes, or once per calendar day, whichever comes first |
 | Heartbeat | Every message carries the time of the run, in `display.timezone` |
 
-A card shows the live price with its time, and the entry, stop and target
-exactly as recorded. Until 31 December 2026 the last daily close was printed as
+A recommendation has two halves, SPOT and BINANCE FUTURES, each at Binance's own
+live price (§10.2e), with the recorded paper trade below them. The summary has
+the same two halves, and lists every open trade with its entry, price now, stop
+and target. Watchlist coins and refused signals keep a plain card: they are not
+trades, so they are not dressed up as one. Until 31 December 2026 the last daily close was printed as
 the "entry", and a card offered ZRO at 0.568 while it traded at 0.60.
 
 The fingerprint is a SHA-256 prefix of the sorted symbol list, so ordering and
@@ -1061,8 +1134,9 @@ Delivered as a GitHub Actions artifact on every scan, and by email weekly.
 ```
 ingest (optional)
   → scan
+    → read Binance (optional)
     → generate signals
-      → generate watchlist (only if no signals)
+      → generate watchlist (only if no buy signals)
         → paper: fill pending, manage open, close triggered
           → paper: open new pending from signals
             → compute ledger stats
@@ -1072,7 +1146,8 @@ ingest (optional)
 
 Failure isolation: a Telegram outage never loses research output, because
 everything is already committed to the database. Ingestion failure still
-allows scanning yesterday's data.
+allows scanning yesterday's data. If Binance cannot be read, trades are recorded
+as usual and the message says which prices are missing and why.
 
 `CycleSummary` records `ingested`, `regime`, `n_scored`, `n_signals`,
 `n_watchlist`, `n_paper_opened`, `n_paper_closed`, `ledger`, `notified`.
@@ -1095,6 +1170,7 @@ allows scanning yesterday's data.
 | `alpha paper-update` | Advance the ledger against new bars |
 | `alpha performance` | Ledger performance including week-by-week |
 | `alpha run-cycle [--skip-ingest]` | The full automated cycle |
+| `alpha binance` | Check that Binance can be read from this computer. Exit code 1 if not |
 | `alpha report [--out] [--top] [--email]` | Write (and optionally email) the HTML report |
 | `alpha validate [--horizons] [--walk-forward]` | Test whether the composite predicts returns |
 | `alpha status [--limit]` | Recent ingestion runs |
@@ -1137,8 +1213,8 @@ trades.
 
 ## 20. Testing
 
-167 tests, 2,399 lines, ratio ≈ 0.51 test-to-source. All financial
-mathematics is pinned to hand-computed expected values.
+More than 600 tests. All financial mathematics is pinned to hand-computed
+expected values.
 
 | Module | Tests | Focus |
 |--------|-------|-------|
@@ -1156,6 +1232,9 @@ mathematics is pinned to hand-computed expected values.
 | `test_migrate.py` / `test_repository.py` / `test_pipeline.py` | 12 | Schema evolution, upserts, full cycle |
 | `test_ingestion.py` / `test_walkforward.py` / `test_config.py` | 8 | Mocked providers, leakage-free folds, shipped config validity |
 | `test_side.py` / `test_shorts.py` / `test_short_study.py` | 50+ | Short arithmetic, separate books, and a study that finds an edge only when there is one |
+
+| `test_live_price.py` | 30+ | A trade's first day, and the ledger against the backtester on 300 random markets |
+| `test_binance.py` | 80+ | Reading, failing, wrong coins, funding signs, leverage, and cards word for word |
 
 Notable property tests: factor lookahead invariance; watchlist entries can
 never reach the ledger by any path; six cycles in one day produce exactly one
@@ -1232,7 +1311,7 @@ liquidity: `window` 30
 `symbol` BTC · `sma_fast` 50 · `sma_slow` 200
 
 ### signals
-`top_n` 5 · `min_composite` {bull 70, neutral 80, bear 101} ·
+`warning` text shown on every buy · `top_n` 5 · `min_composite` {bull 70, neutral 80, bear 101} ·
 `atr_period` 14 · `stop_atr_mult` 2.0 · `target_risk_reward` 2.0 ·
 `regime_confidence_mult` {bull 1.0, neutral 0.85, bear 0.0} ·
 `expected_holding_bars` 20 · `watchlist_enabled` true ·
@@ -1242,6 +1321,19 @@ liquidity: `window` 30
 ### shorts
 `enabled` true · `warning` text shown on every short · `top_n` 5 ·
 `min_score` {bull 101, neutral 80, bear 70} · `shared_factors` [liquidity]
+
+### binance
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| `enabled` | true | Give recommendations at Binance's prices |
+| `spot_url` / `futures_url` | see §5.4c | Public addresses |
+| `quote` | USDT | Currency of both markets |
+| `timeout_seconds` | 10 | Per request; retries follow `market_data.retry` |
+| `unit_prefixes` | 1000, 10000, 1000000, 1M | Bundle names and their sizes |
+| `max_price_gap` | 0.05 | Further apart than this, it is taken for another coin |
+| `default_funding_hours` | 8 | For contracts Binance does not list separately |
+| `maintenance_margin` | 0.05 | Assumed for the leverage warning. Small trades are charged about 0.004 to 0.025 |
+| `stop_buffer` | 1.5 | A forced close must be at least this many times as far as the stop |
 
 ### liquidity_gate
 `enabled` true · `lookback_bars` 30 · `min_adv_usd` 250,000 ·

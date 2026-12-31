@@ -28,7 +28,7 @@ from alpha_engine.signals.paper import PaperTrader
 from alpha_engine.signals.rules import at_live_price
 from alpha_engine.signals.schemas import TradeSignal
 from tests.conftest import _fresh_factory
-from tests.test_paper import make_signal, seed
+from tests.test_paper import earned, make_signal, seed
 from tests.test_shorts import make_short
 
 DAY = datetime(2026, 1, 5, tzinfo=timezone.utc)
@@ -268,11 +268,11 @@ def test_an_old_close_never_values_a_newer_trade(session, free) -> None:
     """Closed at 95 yesterday, bought at 100 today. That is not a $50 loss."""
     begin(session, free, make_signal())
     store(session, "1d", [candle(DAY - timedelta(days=1), 95, 96, 94, 95)])
-    assert PaperTrader(free).open_position_marks(session) == [("AAA", pytest.approx(0.0))]
+    assert earned(PaperTrader(free), session) == [("AAA", pytest.approx(0.0))]
     now = PaperTrader(free, today={"AAA": candle(DAY, 95, 104, 94, 103)})
-    assert now.open_position_marks(session) == [("AAA", pytest.approx(30.0))]
+    assert earned(now, session) == [("AAA", pytest.approx(30.0))]
     store(session, "1d", [candle(DAY, 95, 104, 94, 102)])                  # the day has ended
-    assert PaperTrader(free).open_position_marks(session) == [("AAA", pytest.approx(20.0))]
+    assert earned(PaperTrader(free), session) == [("AAA", pytest.approx(20.0))]
 
 
 def test_the_start_time_survives_a_backup(session, params, tmp_path) -> None:

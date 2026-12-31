@@ -230,19 +230,23 @@ def cmd_run_cycle(
     skip_ingest: bool = typer.Option(False, "--skip-ingest", help="Scan stored data only"),
 ) -> None:
     """Run the FULL automated cycle: ingest, scan, signals, paper, notify."""
+    from alpha_engine.config import get_parameters
     from alpha_engine.pipeline import Pipeline
 
-    ingestion = None
+    ingestion = binance = None
     if not skip_ingest:
+        from alpha_engine.market_data.binance import BinanceReader
         from alpha_engine.market_data.ccxt_provider import CCXTProvider
         from alpha_engine.market_data.coingecko_provider import CoinGeckoProvider
         from alpha_engine.market_data.ingestion import IngestionService
 
         ingestion = IngestionService(CCXTProvider(), CoinGeckoProvider())
+        if get_parameters().binance.enabled:
+            binance = BinanceReader()
 
     init_db()
     with get_session_factory()() as session:
-        summary = Pipeline(ingestion=ingestion).run(session)
+        summary = Pipeline(ingestion=ingestion, binance=binance).run(session)
     typer.echo(
         f"cycle: regime={summary.regime} scored={summary.n_scored} "
         f"signals={summary.n_signals} opened={summary.n_paper_opened} "
@@ -897,6 +901,49 @@ def _as_utc(dt):
     from datetime import timezone as _tz
 
     return dt if dt.tzinfo else dt.replace(tzinfo=_tz.utc)
+
+
+@app.command("binance")
+def cmd_binance() -> None:
+    """Check that Binance can be read from here, and show what it says.
+
+    Exit code 1 when either market cannot be read.
+    """
+    from alpha_engine.config import get_parameters
+    from alpha_engine.market_data.binance import BinanceReader
+    from alpha_engine.signals.paper import PaperTrader
+
+    params = get_parameters()
+    typer.echo("Reading Binance's public prices (no login, no key)...")
+    market = BinanceReader(params).read()
+    for name, found, problem in (
+        ("spot", market.spot, market.spot_problem),
+        ("futures", market.futures, market.futures_problem),
+    ):
+        typer.echo(
+            f"  {name:<8} FAILED: {problem}" if found is None
+            else f"  {name:<8} OK, {len(found)} coins"
+        )
+
+    init_db()
+    with get_session_factory()() as session:
+        shorts = [t.symbol for t in PaperTrader(params).open_trades(session, Side.SHORT)]
+    if market.futures is not None:
+        typer.echo(f"\n{'coin':<8}{'futures price':>16}  {'contract':<16}"
+                   f"{'funding a day':>13}{'smallest order':>17}")
+        # The market itself, and every coin the model is short on right now.
+        for coin in dict.fromkeys([params.regime.symbol, "ETH", *shorts]):
+            c = market.futures.get(coin)
+            typer.echo(
+                f"{coin:<8}no futures contract on Binance" if c is None
+                else f"{coin:<8}{format_price(c.price):>16}  {c.symbol:<16}"
+                     f"{c.funding_rate * 24 / c.funding_hours:>+13.3%}"
+                     f"{f'${c.min_order_usd:,.2f}':>17}"
+            )
+        typer.echo("\nFunding above zero is paid by buyers to short sellers.")
+    if market.spot is None or market.futures is None:
+        typer.echo("\nThe model keeps working. Its messages will say which prices are missing.")
+        raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------- running on your own machine

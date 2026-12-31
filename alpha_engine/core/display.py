@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from alpha_engine.config.settings import DisplayParams
@@ -27,6 +28,21 @@ def format_price(value: float | None) -> str:
         leading = math.floor(math.log10(abs(value)))
         decimals = max(_MIN_DECIMALS, _SIGNIFICANT_DIGITS - 1 - leading)
     return f"{value:,.{decimals}f}"
+
+
+def format_on_tick(value: float, tick: Decimal) -> str:
+    """The nearest price that an exchange accepts.
+
+    Exchanges only take prices in whole steps. A stop of 0.66238 is refused
+    when the step is 0.001, so 0.662 is what the reader needs.
+    """
+    decimals = max(0, -tick.normalize().as_tuple().exponent)
+    return f"{(Decimal(str(value)) / tick).to_integral_value() * tick:,.{decimals}f}"
+
+
+def format_dollars(value: float) -> str:
+    """A profit or a loss with its sign in front: +$12.30 or -$4.00."""
+    return f"{'-' if value < 0 else '+'}${abs(value):,.2f}"
 
 
 def format_time(moment: datetime, display: DisplayParams) -> str:

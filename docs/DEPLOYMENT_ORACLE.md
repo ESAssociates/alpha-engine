@@ -2,7 +2,7 @@
 
 The model runs every 4 hours on a small Oracle Cloud machine and sends its
 results to Telegram. It trades on paper only. It has no exchange login and
-cannot place a real order.
+cannot place a real order. It reads public prices from Kraken and Binance.
 
 ## Install, or install again
 
@@ -25,6 +25,7 @@ Running it again is safe. Settings, trades and prices are kept.
 | `sudo alpha-engine trades` | Every trade, with the profit re-checked |
 | `sudo alpha-engine journal` | Every signal, taken or declined, and why |
 | `sudo alpha-engine run` | Run a scan now |
+| `sudo alpha-engine binance` | Can this machine read Binance's prices? |
 | `sudo alpha-engine logs` | The last messages it printed |
 | `sudo alpha-engine update` | Get the newest version, only if its tests passed. Waits up to 10 minutes for them |
 | `sudo alpha-engine secrets` | Change Telegram, or add the silence alarm |

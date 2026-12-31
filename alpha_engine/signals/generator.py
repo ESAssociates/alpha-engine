@@ -9,11 +9,13 @@ Qualification gates, in order:
     4. Risk gate — the position sizer must return a tradeable size.
 
 Shorts are produced only when ``shorts.enabled`` is set, and only ever
-reach the paper ledger.
+reach the paper ledger. The caller may say which coins cannot be shorted where
+the owner trades; those are passed over before places are given out.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -38,23 +40,36 @@ from alpha_engine.signals.schemas import TradeSignal
 
 log = get_logger(__name__)
 
+#: Why a coin cannot be shorted, or "" when it can.
+Objection = Callable[[str], str]
+
+
+def _no_objection(symbol: str) -> str:
+    return ""
+
 
 class SignalGenerator:
     """Turns the ranked scoreboard into fully-specified trade cards."""
 
     def __init__(self, params: Parameters | None = None) -> None:
         self._params = params or get_parameters()
+        #: (symbol, reason) for coins weak enough to short in the last call
+        #: that were passed over because they cannot be shorted.
+        self.last_passed_over: list[tuple[str, str]] = []
 
-    def generate(self, session: Session, scan: ScanResult) -> list[TradeSignal]:
+    def generate(
+        self, session: Session, scan: ScanResult, cannot_short: Objection = _no_objection
+    ) -> list[TradeSignal]:
         """Produce actionable signals from a completed scan: buys, then shorts."""
-        sides = [Side.LONG, Side.SHORT] if self._params.shorts.enabled else [Side.LONG]
-        signals = [
-            signal
-            for side in sides
-            for signal in self._build(
-                session, scan, entry_rule(self._params, side), actionable=True
+        self.last_passed_over = []
+        signals = self._build(
+            session, scan, entry_rule(self._params, Side.LONG), actionable=True
+        )
+        if self._params.shorts.enabled:
+            signals += self._build(
+                session, scan, entry_rule(self._params, Side.SHORT), actionable=True,
+                objection=cannot_short,
             )
-        ]
         log.info("signals: %d qualified of %d scored (regime=%s)",
                  len(signals), len(scan.scores), scan.regime.regime.value)
         return signals
@@ -89,19 +104,22 @@ class SignalGenerator:
         return "a coin scored high enough but failed a safety check (size or liquidity)."
 
     # ------------------------------------------------------------------
-    def why_no_shorts(self, session: Session, scan: ScanResult) -> str:
+    def why_no_shorts(
+        self, session: Session, scan: ScanResult, cannot_short: Objection = _no_objection
+    ) -> str:
         """The same sentence for the short-selling test."""
         rule = entry_rule(self._params, Side.SHORT)
         regime = scan.regime.regime.value
         if rule.blocked_in(regime):
             return "the market is rising, and shorts are only tried when it is not."
         for score, points in self._ranked(scan, Side.SHORT):
-            if self._tradeable(load_bars(session, score.symbol, scan.timeframe)):
+            bars = load_bars(session, score.symbol, scan.timeframe)
+            if self._tradeable(bars) and not cannot_short(score.symbol):
                 return (
                     f"no coin is weak enough. The closest is {score.symbol} with a short "
                     f"score of {points:.0f}, and this market needs {rule.limits[regime]:.0f}."
                 )
-        return "no coin is traded enough to short safely."
+        return "no coin that is traded enough can be shorted."
 
     # ------------------------------------------------------------------
     def watchlist(
@@ -164,6 +182,7 @@ class SignalGenerator:
         rule: EntryRule,
         actionable: bool,
         block_reason: str = "",
+        objection: Objection = _no_objection,
     ) -> list[TradeSignal]:
         """Shared construction path for signals and watchlist entries."""
         sig = self._params.signals
@@ -186,6 +205,10 @@ class SignalGenerator:
             df = load_bars(session, score.symbol, scan.timeframe)
             if rule.tradeable_only and not self._tradeable(df):
                 log.debug("%s: too thin to %s, skipped", score.symbol, side.value)
+                continue
+            if problem := objection(score.symbol):
+                log.info("%s: %s, passed over", score.symbol, problem)
+                self.last_passed_over.append((score.symbol, problem))
                 continue
             places -= 1
             entry = float(df["close"].iloc[-1])

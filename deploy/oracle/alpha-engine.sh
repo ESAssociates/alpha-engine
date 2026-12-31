@@ -12,6 +12,7 @@ sudo alpha-engine status      is it running, when did it last run, what is next
 sudo alpha-engine trades      every trade, with the profit re-checked
 sudo alpha-engine journal     every signal, taken or declined, and why
 sudo alpha-engine run         run a scan now (about 6 minutes)
+sudo alpha-engine binance     can this computer read Binance's prices?
 sudo alpha-engine logs        the last messages it printed
 sudo alpha-engine backup      send a copy of all trades to Telegram now
 sudo alpha-engine update      get the newest version, only if its tests passed
@@ -54,7 +55,7 @@ word=${1:-help}
 [ $# -eq 0 ] || shift
 case "$word" in
 status) show_status ;;
-trades | journal) as_model "$word" "$@" ;;
+trades | journal | binance) as_model "$word" "$@" ;;
 run)
     note "Scanning. This takes about 6 minutes; the result comes to Telegram."
     systemctl start alpha-scan.service || stop "the scan failed. See: sudo alpha-engine logs"

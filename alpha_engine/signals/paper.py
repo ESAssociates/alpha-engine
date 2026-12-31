@@ -65,7 +65,7 @@ from alpha_engine.market_data.quality import TIMEFRAME_DELTAS
 from alpha_engine.market_data.schemas import Candle
 from alpha_engine.risk.concentration import check_concentration
 from alpha_engine.risk.sizing import portfolio_capacity
-from alpha_engine.signals.schemas import TradeSignal
+from alpha_engine.signals.schemas import OpenTrade, TradeSignal
 
 log = get_logger(__name__)
 
@@ -596,17 +596,13 @@ class PaperTrader:
             log.warning("could not journal signal for %s", signal.symbol)
 
     # ------------------------------------------------------------------
-    def open_position_marks(
-        self, session: Session, side: Side | None = None
-    ) -> list[tuple[str, float]]:
-        """Per-position unrealized P&L, newest first.
+    def open_trades(self, session: Session, side: Side | None = None) -> list[OpenTrade]:
+        """Every running trade with its levels and what it has earned so far.
 
-        The summary said "2 open" and never named them, which left the
-        reader unable to connect the ledger line to the positions it
-        describes. Returned as a list so the caller decides how much to
-        show.
+        The summary once said "2 open" and never named them, which left the
+        reader unable to connect the ledger line to the positions it describes.
         """
-        marks: list[tuple[str, float]] = []
+        found: list[OpenTrade] = []
         tf = self._params.scoring.timeframe
         for trade in self.open_positions(session, side):
             asset = session.get(Asset, trade.asset_id)
@@ -633,8 +629,14 @@ class PaperTrader:
                 trade, marked_at
             )
             gross = gross_pnl(Side(trade.side), trade.entry_price, mark, trade.quantity)
-            marks.append((asset.symbol, gross - exit_costs))
-        return marks
+            found.append(
+                OpenTrade(
+                    symbol=asset.symbol, entry=trade.entry_price, now=mark,
+                    stop=trade.stop_price, target=trade.target_price,
+                    pnl_usd=gross - exit_costs,
+                )
+            )
+        return found
 
     def _mark_to_market(
         self, session: Session, open_rows: list[PaperTrade], side: Side | None
@@ -647,8 +649,8 @@ class PaperTrader:
         """
         if not open_rows:
             return 0.0, 0
-        marks = self.open_position_marks(session, side)
-        return sum(pnl for _, pnl in marks), len(marks)
+        trades = self.open_trades(session, side)
+        return sum(t.pnl_usd for t in trades), len(trades)
 
 
 def next_start(signalled: datetime, timeframe: str) -> datetime:

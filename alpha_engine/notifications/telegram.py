@@ -17,16 +17,17 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from alpha_engine.config import get_settings
 from alpha_engine.config.settings import DisplayParams
-from alpha_engine.core.display import format_price
+from alpha_engine.core.display import format_dollars, format_price
 from alpha_engine.core.logging import get_logger
 from alpha_engine.core.side import Side, risk_per_unit
 from alpha_engine.notifications.policy import heartbeat_line
 from alpha_engine.scoring.schemas import RegimeState
-from alpha_engine.signals.schemas import TradeSignal
+from alpha_engine.signals.schemas import OpenTrade, TradeSignal
 
 log = get_logger(__name__)
 
 _API = "https://api.telegram.org"
+NOT_ADVICE = "Research signal, not financial advice."
 _MAX_LEN = 4000  # Telegram hard limit is 4096; margin for safety
 _MAX_CAPTION = 1024  # Telegram's own limit for a file caption
 
@@ -63,7 +64,7 @@ def _levels(signal: TradeSignal, entry: float | None, when: str) -> list[str]:
     ]
 
 
-def _reasons(signal: TradeSignal) -> list[str]:
+def reason_lines(signal: TradeSignal) -> list[str]:
     """Why the coin was chosen, starting with which price that was based on."""
     reasons = list(signal.reasoning)
     if signal.chosen_at_close is not None:
@@ -100,9 +101,8 @@ def format_signal(
     actually opened: same entry, same stop, same target, same size — and
     a reader has no way to tell a trade from a hypothetical.
 
-    ``warning`` is printed at the top of a short card. A short looks like
-    any other trade in the chat, and copying one with borrowed money can
-    lose more than the stop suggests, so the card says what it is first.
+    ``warning`` is printed at the top of a trade that is recommended. It looks
+    like any other trade in the chat, so the card says what it is first.
 
     ``entry`` is the recorded entry of a trade that has begun and ``when`` the
     time of its price. ``starts`` is for a trade that has not begun yet.
@@ -119,18 +119,18 @@ def format_signal(
     waits = signal.actionable and not declined_reason and not signal.is_live
     lines = [
         header,
+        *([warning] if warning else []),
         *(_start_line(starts) if waits else []),
         *levels,
         f"size    ${signal.position_size_usd:,.0f} ({signal.position_fraction:.0%} of capital)",
         f"hold    ~{signal.expected_holding_bars} bars",
         "why:",
-        *_reasons(signal),
+        *reason_lines(signal),
     ]
     if declined_reason:
         lines.append(f"NOT OPENED: {declined_reason}")
         lines.append("These are the levels it WOULD have used. No position exists.")
-    lines.append("Research signal, not financial advice.")
-    lines = [*lines]
+    lines.append(NOT_ADVICE)
     return "\n".join(lines)
 
 
@@ -149,9 +149,9 @@ def _format_short(
         f"size    ${signal.position_size_usd:,.0f} ({signal.position_fraction:.0%} of paper capital)",
         f"hold    ~{signal.expected_holding_bars} bars",
         "why:",
-        *_reasons(signal),
+        *reason_lines(signal),
         status,
-        "Research signal, not financial advice.",
+        NOT_ADVICE,
     ]
     return "\n".join(line for line in lines if line)
 
@@ -215,18 +215,21 @@ def format_cycle_summary(
     n_closed: int,
     ledger: dict[str, float],
     n_watchlist: int = 0,
+    watchlist_note: str = "",
     skips: list[tuple[str, str]] | None = None,
-    open_marks: list[tuple[str, float]] | None = None,
+    holding: list[OpenTrade] | None = None,
     no_buys: str = "",
     shorts: ShortBook | None = None,
+    binance: BinanceNews | None = None,
     display: DisplayParams | None = None,
 ) -> str:
     """Header message summarizing one full cycle.
 
     Every number up to the ledger line describes the BUY book only. Shorts
-    get their own line, so neither record can hide behind the other.
+    get their own lines, so neither record can hide behind the other. With
+    ``binance`` the two are also given headings: spot, and futures.
     """
-    watch = f" | watchlist: {n_watchlist}" if n_watchlist else ""
+    watch = f" | watchlist: {n_watchlist}{watchlist_note}" if n_watchlist else ""
     pending = ledger.get("pending", 0)
     pending_txt = f", {pending:.0f} pending fill" if pending else ""
     fees = ledger.get("total_fees_usd", 0)
@@ -234,61 +237,98 @@ def format_cycle_summary(
     unrealized = ledger.get("unrealized_pnl_usd", 0)
     marked = ledger.get("marked_positions", 0)
     closed = ledger.get("closed", 0)
-
-    # Open positions are shown alongside realized profit, never folded
-    # into it. Winners close at their target and losers stay open, so a
-    # realized-only headline reports the wins early and the losses never.
-    mark_txt = (
-        f"\nunrealized: ${unrealized:,.2f} on {marked:.0f} marked | "
-        f"net ${realized + unrealized:,.2f}"
-        if marked
-        else ""
-    )
     # Three trades is not a track record. Saying so in the message is
     # cheaper than letting a 100% win rate look like evidence.
     caveat = f"  [{closed:.0f} trades — not yet meaningful]" if closed < 30 else ""
-    stale = ""
+
+    lines = [
+        "Alpha Engine cycle complete",
+        heartbeat_line(display=display),
+        f"regime: {regime.description}",
+    ]
+    if binance is not None:
+        lines += ["", "SPOT (you can only buy)", *_not_read("spot", binance.spot_problem)]
+    if no_buys:
+        lines.append(f"NOT BUYING: {no_buys}")
+    lines += [
+        f"scored: {n_scored} assets | signals: {n_signals}{watch} | "
+        f"paper opened: {n_opened} | closed: {n_closed}",
+        f"ledger: {ledger.get('open', 0):.0f} open{pending_txt}, {closed:.0f} closed, "
+        f"win rate {ledger.get('win_rate', 0):.0%}, realized ${realized:,.2f} "
+        f"(after ${fees:,.2f} costs){caveat}",
+    ]
+    # Open positions are shown alongside realized profit, never folded
+    # into it. Winners close at their target and losers stay open, so a
+    # realized-only headline reports the wins early and the losses never.
+    if marked:
+        lines.append(
+            f"unrealized: ${unrealized:,.2f} on {marked:.0f} marked | "
+            f"net ${realized + unrealized:,.2f}"
+        )
+    lines += _open_trades("holding", holding)
     if ledger.get("zero_cost_trades", 0):
-        stale = (
-            f"\nwarning: {ledger['zero_cost_trades']:.0f} closed trade(s) carry "
+        lines.append(
+            f"warning: {ledger['zero_cost_trades']:.0f} closed trade(s) carry "
             f"no costs — recorded before the fee fix, so shown GROSS"
         )
-    # "2 open" without naming them leaves the reader unable to connect
-    # the ledger line to the positions it describes.
-    holdings_txt = ""
-    if open_marks:
-        holdings_txt = "\nholding: " + ", ".join(
-            f"{sym} {pnl:+,.2f}" for sym, pnl in open_marks[:6]
-        )
-        if len(open_marks) > 6:
-            holdings_txt += f" +{len(open_marks) - 6} more"
-
     # A qualified signal that was declined is not a failure, but silence
     # about it looks like one.
-    skip_txt = ""
     if skips:
-        detail = "; ".join(f"{sym} ({why})" for sym, why in skips[:3])
-        more = f" +{len(skips) - 3} more" if len(skips) > 3 else ""
-        skip_txt = f"\nnot opened: {detail}{more}"
+        lines.append(f"not opened: {_first_few(skips)}")
 
-    why_txt = f"\nNOT BUYING: {no_buys}" if no_buys else ""
-    shorts_txt = f"\n{format_short_book(shorts)}" if shorts is not None else ""
-
-    return "\n".join(
-        [
-            "Alpha Engine cycle complete",
-            heartbeat_line(display=display),
-            f"regime: {regime.description}{why_txt}",
-            f"scored: {n_scored} assets | signals: {n_signals}{watch} | "
-            f"paper opened: {n_opened} | closed: {n_closed}",
-            f"ledger: {ledger.get('open', 0):.0f} open{pending_txt}, "
-            f"{closed:.0f} closed, "
-            f"win rate {ledger.get('win_rate', 0):.0%}, "
-            f"realized ${realized:,.2f} "
-            f"(after ${fees:,.2f} costs){caveat}{mark_txt}{holdings_txt}{stale}{skip_txt}"
-            f"{shorts_txt}",
+    if binance is not None:
+        lines += [
+            "", "BINANCE FUTURES (you can buy, or sell first)",
+            *_not_read("futures", binance.futures_problem), _futures_longs(binance, n_signals),
         ]
-    )
+    if shorts is not None:
+        lines.append(format_short_book(shorts))
+    if binance is not None and binance.passed_over:
+        lines.append(f"weak, but cannot be shorted: {_first_few(binance.passed_over)}")
+    return "\n".join(lines)
+
+
+def _open_trades(title: str, trades: list[OpenTrade] | None) -> list[str]:
+    """One line for each running trade, with every number it is judged by."""
+    if not trades:
+        return []
+    return [
+        f"{title}:",
+        *(
+            f"  {t.symbol}: entry {format_price(t.entry)}, now {format_price(t.now)}, "
+            f"stop {format_price(t.stop)}, target {format_price(t.target)}, "
+            f"so far {format_dollars(t.pnl_usd)}" + (f" ({t.note})" if t.note else "")
+            for t in trades
+        ),
+    ]
+
+
+def _first_few(reasons: list[tuple[str, str]], limit: int = 3) -> str:
+    """For example: HYPE (the book is full); SOL (already live) +2 more."""
+    shown = "; ".join(f"{symbol} ({why})" for symbol, why in reasons[:limit])
+    return shown + (f" +{len(reasons) - limit} more" if len(reasons) > limit else "")
+
+
+class BinanceNews(BaseModel):
+    """What the summary says about Binance, besides the two books."""
+
+    longs: list[str] = Field(default_factory=list)
+    """Coins recommended this time that can also be bought as a future."""
+    passed_over: list[tuple[str, str]] = Field(default_factory=list)
+    """Coins weak enough to short, and why Binance cannot short them."""
+    spot_problem: str = ""
+    futures_problem: str = ""
+    """Why that half could not be read, when it could not."""
+
+
+def _not_read(market: str, problem: str) -> list[str]:
+    return [f"WARNING: Binance's {market} prices could not be read: {problem}."] if problem else []
+
+
+def _futures_longs(news: BinanceNews, n_signals: int) -> str:
+    if news.longs:
+        return f"long: {', '.join(news.longs)}. Same trades as spot, so take one or the other."
+    return f"long: none{', for the same reason as spot' if not n_signals else ' this time'}."
 
 
 class ShortBook(BaseModel):
@@ -297,31 +337,32 @@ class ShortBook(BaseModel):
     opened: int = 0
     closed: int = 0
     stats: dict[str, float] = Field(default_factory=dict)
-    marks: list[tuple[str, float]] = Field(default_factory=list)
+    trades: list[OpenTrade] = Field(default_factory=list)
+    waiting: list[str] = Field(default_factory=list)
+    """Coins whose trade has not begun yet."""
     idle_reason: str = ""
     """Why nothing is being shorted, when nothing is."""
 
 
 def format_short_book(book: ShortBook) -> str:
-    """One line for the short-selling test, kept apart from the buys."""
+    """The short-selling test, kept apart from the buys."""
     s = book.stats
     parts = [f"{s.get('open', 0):.0f} open"]
     if s.get("pending", 0):
-        parts.append(f"{s['pending']:.0f} waiting to start")
+        names = f" ({', '.join(book.waiting)})" if book.waiting else ""
+        parts.append(f"{s['pending']:.0f} waiting to start{names}")
     parts.append(f"{s.get('closed', 0):.0f} closed")
     if s.get("closed", 0):
         parts.append(f"win rate {s.get('win_rate', 0):.0%}")
         parts.append(f"realized ${s.get('total_pnl_usd', 0):,.2f}")
     if s.get("marked_positions", 0):
         parts.append(f"open ones now ${s.get('unrealized_pnl_usd', 0):,.2f}")
-    text = "shorts (paper test only): " + ", ".join(parts)
+    lines = ["shorts (paper test only): " + ", ".join(parts)]
     if book.opened or book.closed:
-        text += f"\nthis time: {book.opened} new, {book.closed} closed"
+        lines.append(f"this time: {book.opened} new, {book.closed} closed")
     if book.idle_reason:
-        text += f"\nNOT SHORTING: {book.idle_reason}"
-    if book.marks:
-        text += "\nshort on: " + ", ".join(f"{sym} {pnl:+,.2f}" for sym, pnl in book.marks)
-    return text
+        lines.append(f"NOT SHORTING: {book.idle_reason}")
+    return "\n".join([*lines, *_open_trades("short on", book.trades)])
 
 
 # ---------------------------------------------------------------- sending

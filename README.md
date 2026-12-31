@@ -20,6 +20,7 @@ research; decisions remain human.
 | 7 | Full automation: Telegram alerts, cloud scheduler, HTML report | ✅ |
 | 8 | Live on its own machine: permanent trade record, backups, alarms | ✅ |
 | 9 | Short selling, on paper only and in its own book | On trial |
+| 10 | Every recommendation at Binance's prices, for spot and for futures | ✅ |
 
 ## Running it live
 
