@@ -2,9 +2,14 @@
 
 Fidelity rules — identical to the backtest engine, on purpose:
 
-- A signal forms on a bar CLOSE and fills at the NEXT bar's OPEN. You
-  cannot buy at a price that has already printed, and a ledger that
-  pretends otherwise reports profits nobody could have captured.
+- A signal forms on a bar CLOSE and is traded at the first price that can
+  still be had. With a live price that is the price now, minutes after the
+  close. Without one, the trade waits for the next bar's OPEN. You cannot
+  buy at a price that has already printed, and a ledger that pretends
+  otherwise reports profits nobody could have captured.
+- A trade is judged only on prices from after it began. On its first day
+  that takes the finer candles. Where they leave a doubt, the stop is
+  assumed hit and the target is not.
 - Slippage always moves price against the trader; fees are charged on
   both sides. Cost parameters are read from ``backtest`` config so
   there is exactly ONE cost model in the platform — paper results and
@@ -24,10 +29,15 @@ day has begun, so a waiting trade can start on time instead of a day later,
 at the same price. Its latest price values the open trades. Exits still wait
 for the day to end: closing one early would free the coin while the signal
 that opened it is still standing, and it would be opened again at once.
+
+Until 31 December 2026 every trade waited for the next open, up to a day
+after its message. ``started_at`` is empty for those and set for the rest.
 """
 
 from __future__ import annotations
 
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -58,6 +68,24 @@ from alpha_engine.risk.sizing import portfolio_capacity
 from alpha_engine.signals.schemas import TradeSignal
 
 log = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class _LivedBar:
+    """One finished bar, as a particular trade lived through it.
+
+    ``low`` and ``high`` cover every price the trade MAY have seen, and decide
+    whether the stop was hit. ``sure_low`` and ``sure_high`` cover only prices
+    it certainly saw, and decide the target. They differ on the first day
+    alone, when part of the bar was over before the trade began.
+    """
+
+    ts: datetime
+    close: float
+    low: float
+    high: float
+    sure_low: float
+    sure_high: float
 
 
 class PaperTrader:
@@ -105,11 +133,20 @@ class PaperTrader:
         """Everything committed but not yet realized (pending + open)."""
         return self._with_status(session, ("pending", "open"), side)
 
+    def with_symbols(
+        self, session: Session, trades: list[PaperTrade]
+    ) -> list[tuple[PaperTrade, str]]:
+        """Each trade with the symbol of its coin."""
+        return [(t, session.get(Asset, t.asset_id).symbol) for t in trades]
+
     # ------------------------------------------------------------------
     def open_from_signals(
         self, session: Session, signals: list[TradeSignal]
     ) -> list[PaperTrade]:
-        """Record signals as PENDING positions, to be filled next bar.
+        """Open a paper position for each signal the risk limits allow.
+
+        A signal offered at a live price begins at once, at that price. Any
+        other is recorded as PENDING and begins at the next bar's open.
 
         Dedupe rule: at most one live position per asset — a fresh signal
         for a symbol already pending or open is ignored, because the
@@ -138,9 +175,7 @@ class PaperTrader:
                 continue
             side = signal.side
             if any(signal.symbol in symbols for symbols in held.values()):
-                log.info("%s: position already live, signal skipped", signal.symbol)
-                self.last_skips.append((signal.symbol, "already live"))
-                self._log_signal(session, signal, taken=False, reason="already live")
+                self.decline(session, signal, "already live")
                 continue
             # A buy looks only at the buy book. A short must also leave room
             # for the buys, so it counts the money both books are using.
@@ -149,9 +184,7 @@ class PaperTrader:
                 count[side], in_use, risk.paper_capital_usd, risk
             )
             if not allowed:
-                log.info("%s: %s — signal skipped", signal.symbol, reason)
-                self.last_skips.append((signal.symbol, reason))
-                self._log_signal(session, signal, taken=False, reason=reason)
+                self.decline(session, signal, reason)
                 continue
 
             asset = session.scalar(select(Asset).where(Asset.symbol == signal.symbol))
@@ -166,9 +199,7 @@ class PaperTrader:
                 session, signal.symbol, held[side]
             )
             if not diversifying:
-                log.info("%s: %s — signal skipped", signal.symbol, why)
-                self.last_skips.append((signal.symbol, why))
-                self._log_signal(session, signal, taken=False, reason=why)
+                self.decline(session, signal, why)
                 continue
             if why:
                 log.info("%s: %s", signal.symbol, why)
@@ -178,7 +209,7 @@ class PaperTrader:
                 status="pending",
                 opened_at=signal.created_at,
                 signal_price=signal.entry_price,
-                entry_price=0.0,          # unknown until the next bar opens
+                entry_price=0.0,          # unknown until the trade begins
                 stop_price=signal.stop_price,
                 target_price=signal.target_price,
                 quantity=0.0,
@@ -188,6 +219,11 @@ class PaperTrader:
                 confidence=signal.confidence,
                 reasoning="\n".join(signal.reasoning),
             )
+            if signal.is_live:
+                trade.started_at = signal.created_at
+                if not self._begin(trade, signal.entry_price, signal.symbol):
+                    self.decline(session, signal, "the stop or target would be below zero")
+                    continue
             session.add(trade)
             opened.append(trade)
             self._log_signal(session, signal, taken=True, reason="")
@@ -200,8 +236,14 @@ class PaperTrader:
 
         session.commit()
         if opened:
-            log.info("paper: %d signal(s) queued for next-open fill", len(opened))
+            log.info("paper: %d signal(s) opened", len(opened))
         return opened
+
+    def decline(self, session: Session, signal: TradeSignal, reason: str) -> None:
+        """Write down that a signal was not taken, and why."""
+        log.info("%s: %s — signal skipped", signal.symbol, reason)
+        self.last_skips.append((signal.symbol, reason))
+        self._log_signal(session, signal, taken=False, reason=reason)
 
     # ------------------------------------------------------------------
     def _check_concentration(
@@ -267,7 +309,7 @@ class PaperTrader:
                 df = load_bars(session, asset.symbol, tf)
             except ValueError:
                 continue
-            if self._manage(trade, df):
+            if self._manage(trade, self._lived_bars(session, trade, asset.symbol, df)):
                 closed.append(trade)
 
         session.commit()
@@ -288,8 +330,16 @@ class PaperTrader:
         else:
             return False  # the next bar has not begun yet; stay pending
 
+        if not self._begin(trade, opening, symbol):
+            return False
+        self.last_started.append((trade, started))
+        return True
+
+    # ------------------------------------------------------------------
+    def _begin(self, trade: PaperTrade, price: float, symbol: str) -> bool:
+        """Turn a trade into an open position at ``price``."""
         side = Side(trade.side)
-        fill = entry_fill(side, opening, self._slip)
+        fill = entry_fill(side, price, self._slip)
         if fill <= 0:
             return False
 
@@ -317,7 +367,6 @@ class PaperTrader:
         trade.fees_usd = quantity * fill * self._fee
         trade.status = "open"
         trade.bars_held = 0
-        self.last_started.append((trade, started))
 
         gap_pct = (fill / trade.signal_price - 1) * 100
         log.info(
@@ -327,34 +376,106 @@ class PaperTrader:
         return True
 
     # ------------------------------------------------------------------
-    def _manage(self, trade: PaperTrade, df: pd.DataFrame) -> bool:
-        """Walk bars after entry; close on stop, target, or time. """
+    def _lived_bars(
+        self, session: Session, trade: PaperTrade, symbol: str, df: pd.DataFrame
+    ) -> list[_LivedBar]:
+        """Every finished bar this trade has lived through, oldest first."""
+        # Bars strictly after the signal. For a trade that waited, the first
+        # of them is the fill bar, which can also stop it out.
+        after = df[df["ts"] > _aware(trade.opened_at)]
+        bars = [
+            _LivedBar(ts, close, low, high, low, high)
+            for ts, low, high, close in zip(
+                after["ts"], after["low"].astype(float), after["high"].astype(float),
+                after["close"].astype(float), strict=True,
+            )
+        ]
+        first = self._first_day(session, trade, symbol, df)
+        return bars if first is None else [first, *bars]
+
+    def _first_day(
+        self, session: Session, trade: PaperTrade, symbol: str, df: pd.DataFrame
+    ) -> _LivedBar | None:
+        """The day a live-priced trade began, without the part before it did.
+
+        A daily candle says how high the price went, not when. If the high
+        came before the trade began, it must not stop the trade out; if the
+        low did, it must not count as a win. The finer candles tell the two
+        apart. The one already running when the trade began is a doubt, so
+        it counts for the stop only.
+
+        None if the trade waited for an open, or its first day is not over.
+        """
+        if trade.started_at is None:
+            return None
+        started = _aware(trade.started_at)
+        day = self._bar_start(started)
+        whole = df[df["ts"] == day]
+        if whole.empty:
+            return None
+        low, high = float(whole["low"].iloc[0]), float(whole["high"].iloc[0])
+        close, entry = float(whole["close"].iloc[0]), trade.entry_price
+
+        finer = self._finer_timeframe()
+        parts = pd.DataFrame()
+        if finer is not None:
+            with suppress(ValueError):
+                parts = load_bars(session, symbol, finer)
+        if not parts.empty:
+            end = day + TIMEFRAME_DELTAS[self._params.scoring.timeframe]
+            parts = parts[(parts["ts"] >= day) & (parts["ts"] < end)]
+        if parts.empty or parts["high"].max() < high or parts["low"].min() > low:
+            # Missing or incomplete, so any price of that day may have come
+            # after the start, and none of them certainly did.
+            return _LivedBar(day, close, low, high, entry, entry)
+
+        maybe = parts[parts["ts"] + TIMEFRAME_DELTAS[finer] > started]
+        surely = parts[parts["ts"] >= started]
+        return _LivedBar(
+            day, close,
+            low=min([entry, *maybe["low"]]), high=max([entry, *maybe["high"]]),
+            sure_low=min([entry, *surely["low"]]), sure_high=max([entry, *surely["high"]]),
+        )
+
+    def _finer_timeframe(self) -> str | None:
+        """The finest stored candles below the scored timeframe, if any."""
+        whole = TIMEFRAME_DELTAS[self._params.scoring.timeframe]
+        finer = [t for t in self._params.market_data.timeframes if TIMEFRAME_DELTAS[t] < whole]
+        return min(finer, key=lambda t: TIMEFRAME_DELTAS[t]) if finer else None
+
+    def _bar_start(self, moment: datetime) -> datetime:
+        """Opening time of the scored bar that contains ``moment``."""
+        timeframe = self._params.scoring.timeframe
+        return next_start(moment, timeframe) - TIMEFRAME_DELTAS[timeframe]
+
+    def _began(self, trade: PaperTrade) -> datetime:
+        """When a trade began, whichever way it began."""
+        if trade.started_at is not None:
+            return _aware(trade.started_at)
+        return next_start(_aware(trade.opened_at), self._params.scoring.timeframe)
+
+    # ------------------------------------------------------------------
+    def _manage(self, trade: PaperTrade, bars: list[_LivedBar]) -> bool:
+        """Walk the bars since entry; close on stop, target, or time."""
+        if not bars:
+            return False
         max_hold = self._params.risk.max_holding_bars
         side = Side(trade.side)
-        # Bars strictly after the signal; the first of them is the fill bar,
-        # which is also eligible to stop us out on the same bar.
-        after = df[df["ts"] > _aware(trade.opened_at)]
-        if after.empty:
-            return False
-
-        bars_held = 0
-        for _, bar in after.iterrows():
-            bars_held += 1
+        for held, bar in enumerate(bars, start=1):
             exit_price: float | None = None
             reason = ""
-            low, high = float(bar["low"]), float(bar["high"])
-            if stop_hit(side, low, high, trade.stop_price):
+            if stop_hit(side, bar.low, bar.high, trade.stop_price):
                 exit_price, reason = trade.stop_price, "stop"
-            elif target_hit(side, low, high, trade.target_price):
+            elif target_hit(side, bar.sure_low, bar.sure_high, trade.target_price):
                 exit_price, reason = trade.target_price, "target"
-            elif bars_held >= max_hold:
-                exit_price, reason = float(bar["close"]), "time"
+            elif held >= max_hold:
+                exit_price, reason = bar.close, "time"
 
             if exit_price is not None:
-                self._close(trade, exit_price, bar["ts"], reason, bars_held)
+                self._close(trade, exit_price, bar.ts, reason, held)
                 return True
 
-        trade.bars_held = bars_held
+        trade.bars_held = len(bars)
         return False
 
     # ------------------------------------------------------------------
@@ -373,7 +494,9 @@ class PaperTrader:
         gross = gross_pnl(side, trade.entry_price, fill, trade.quantity)
 
         trade.status = "closed"
-        trade.closed_at = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+        # A bar carries the time it OPENED, which on a trade's first day is
+        # before the trade began.
+        trade.closed_at = max(_aware(ts), self._began(trade))
         trade.exit_price = fill
         trade.exit_reason = reason
         trade.bars_held = bars_held
@@ -384,7 +507,7 @@ class PaperTrader:
         """Cost of holding a short up to ``until``; zero for a buy."""
         return funding_cost(
             Side(trade.side), trade.quantity * trade.entry_price,
-            _aware(trade.opened_at), _aware(until), self._funding,
+            self._began(trade), _aware(until), self._funding,
         )
 
     # ------------------------------------------------------------------
@@ -499,6 +622,10 @@ class PaperTrader:
             today = self._today.get(asset.symbol)
             if today is not None and today.ts > marked_at:
                 mark, marked_at = today.close, today.ts
+            elif marked_at < self._bar_start(self._began(trade)):
+                # Every stored price is older than the trade. Using one would
+                # invent a profit or a loss from before it existed.
+                mark, marked_at = trade.entry_price, self._began(trade)
             # The exit fee is charged against the mark: a position closed
             # here would pay it, so excluding it flatters every holding. A
             # short would also owe the funding it has run up so far.

@@ -45,6 +45,13 @@ font-size:.78rem;color:#777}
 """
 
 
+#: The report is written from stored prices. Telegram has the live ones.
+_NOT_LIVE = (
+    '<p class="muted">Prices on these cards are from the last daily close, not '
+    "live. The Telegram message has the price at the moment it was sent.</p>"
+)
+
+
 def _kpi(label: str, value: str, cls: str = "") -> str:
     return f'<div class="kpi"><span class="v {cls}">{value}</span><span class="l">{label}</span></div>'
 
@@ -171,7 +178,7 @@ def render_report(
 
     # --- signals / watchlist -------------------------------------------
     if signals:
-        signal_html = "".join(_signal_card(s) for s in signals)
+        signal_html = _NOT_LIVE + "".join(_signal_card(s) for s in signals)
     else:
         signal_html = (
             f'<p class="muted">No actionable signals. The {regime_cls.upper()} '
@@ -196,6 +203,7 @@ def render_report(
         shorts_html = (
             "<h2>Short selling — paper test only</h2>"
             f'<div class="note">{escape(short_warning)}</div>'
+            + (_NOT_LIVE if shorts else "")
             + "".join(_signal_card(s) for s in shorts)
             + _performance_section(short_perf)
         )

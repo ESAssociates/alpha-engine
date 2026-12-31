@@ -246,8 +246,9 @@ One row per asset per scan. The raw material for future weight estimation.
 | `side` | String(8) | `long` or `short`. Rows from before shorts existed are `long` |
 | `status` | String(8) | `pending` → `open` → `closed` |
 | `opened_at` | DateTime(tz) | Signal formation time |
-| `signal_price` | Float | Bar **close** when signal formed |
-| `entry_price` | Float | Actual fill (next bar open + slippage). Zero while pending |
+| `started_at` | DateTime(tz), nullable | When it began at a live price. Empty if it waited for the next open |
+| `signal_price` | Float | Price it was offered at: live, or the last close if it waited |
+| `entry_price` | Float | Actual fill, slippage included. Zero while pending |
 | `stop_price` / `target_price` | Float | Re-derived from the fill |
 | `quantity` | Float | |
 | `size_usd` | Float | |
@@ -339,9 +340,12 @@ hundreds.
 ### 5.4b Today's price
 
 The newest candle of every download is unfinished, so it is never stored or
-scored. `IngestionService.today` keeps it in memory until the end of the cycle,
-for three uses: the price shown on a card, the price that open paper trades are
-valued at, and the opening price a waiting trade starts at (§12.1).
+scored. `IngestionService.today` keeps it in memory until the end of the cycle.
+Its latest price is the live price that trades are offered and valued at, and
+its opening price is what a waiting trade starts at (§12.1).
+
+A full download takes minutes. `refresh_today` therefore asks the exchange
+again for the few coins about to be recommended, so their price is seconds old.
 
 ### 5.5 Ingestion orchestration
 
@@ -657,6 +661,19 @@ it, are in `AUDIT.md` (2026-12-31).
 `why_no_buys` and `why_no_shorts` return one plain sentence each, printed in
 the Telegram message whenever a cycle produces no buy, or no short is open.
 
+### 10.2d The live price — `rules.at_live_price`
+
+Coins are **chosen** from finished days, because that is what was tested. They
+are **offered** at the price now, with the stop and target the same distances
+away. A signal is refused, and journalled with the reason, when:
+
+- there is no live price (the download failed, or the coin has not traded today)
+- the price has already passed the stop or the target of the original setup
+- the moved stop or target would be at or below zero
+
+Runs without a download (`--skip-ingest`, `alpha signals`) have no live price.
+Their trades wait for the next daily open, and their cards say so.
+
 ### 10.3 Watchlist — near-miss publication
 
 `SignalGenerator.watchlist(session, scan, n_signals)`
@@ -750,10 +767,15 @@ whether any conclusion drawn from it is meaningful.
 ### 12.1 Lifecycle
 
 ```
-signal formed (bar close)
+signal formed (bar close), offered at the live price
+   → PaperTrade(status="open", started_at=now), entry = live × (1 + slippage)
+
+without a live price
    → PaperTrade(status="pending", signal_price=close, entry_price=0)
       → the next bar begins; its opening price is final at once
          → fill at open × (1 + slippage), status="open", STARTED message
+
+either way
             → stop / target / time stop
                → status="closed", pnl net of all costs
 ```
@@ -762,7 +784,8 @@ signal formed (bar close)
 
 | Rule | Implementation |
 |------|----------------|
-| No lookahead | Fill at the **next bar's open**, never the signal bar's close. You cannot buy a price that has already printed. |
+| No lookahead | Fill at the live price or the **next bar's open**, never the signal bar's close. You cannot buy a price that has already printed. |
+| First day | A trade begun in the middle of a day is judged only on prices after that. The 4-hour candles show which those are; the one already running counts for the stop but not for the target. If they are missing or do not add up to the daily candle, the whole day counts for the stop and none of it for the target. |
 | Slippage | Always against the trader: `+slip` on entry, `−slip` on exit |
 | Fees | Charged on both sides at `fee_bps_per_side` |
 | Ambiguous bars | If a bar spans both stop and target, the **stop** is assumed hit |
@@ -1004,11 +1027,9 @@ per day.
 | Watchlist cards | Send when the symbol **set** changes, or once per calendar day, whichever comes first |
 | Heartbeat | Every message carries the time of the run, in `display.timezone` |
 
-A signal is made at a daily close but may be read hours later. Cards therefore
-show the price now, with the stop and target moved to it by the same distances
-the ledger will use, and name the old close for what it is. Until 31 December
-2026 the old close was printed as the "entry", and a card offered ZRO at 0.568
-while it traded at 0.60.
+A card shows the live price with its time, and the entry, stop and target
+exactly as recorded. Until 31 December 2026 the last daily close was printed as
+the "entry", and a card offered ZRO at 0.568 while it traded at 0.60.
 
 The fingerprint is a SHA-256 prefix of the sorted symbol list, so ordering and
 score drift do not trigger resends. The heartbeat means a silent day is

@@ -21,9 +21,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from alpha_engine.config import Parameters
-from alpha_engine.core.side import Side, geometry_ok, stop_price, target_price
+from alpha_engine.core.side import (
+    Side,
+    geometry_ok,
+    stop_hit,
+    stop_price,
+    target_hit,
+    target_price,
+)
 from alpha_engine.scoring.schemas import AssetScore
 from alpha_engine.scoring.strategy_helpers import weighted_composite
+from alpha_engine.signals.schemas import TradeSignal
 
 
 @dataclass(frozen=True)
@@ -93,3 +101,38 @@ def trade_levels(
     stop = stop_price(side, price, distance)
     target = target_price(side, price, distance * risk_reward)
     return (stop, target) if geometry_ok(side, price, stop, target) else None
+
+
+def at_live_price(
+    signal: TradeSignal, price: float | None
+) -> tuple[TradeSignal | None, str]:
+    """The same trade, offered at the price now.
+
+    Coins are CHOSEN from finished days, because that is what was tested. But
+    nobody can trade at a close from hours ago, so the entry must be the price
+    now, with the stop and target the same distance away as before.
+
+    Returns:
+        (signal, "") or (None, why it cannot be offered).
+    """
+    if price is None:
+        return None, "no live price right now"
+    if stop_hit(signal.side, price, price, signal.stop_price):
+        return None, "the price has already passed the stop"
+    if target_hit(signal.side, price, price, signal.target_price):
+        return None, "the price has already passed the target"
+    moved = price - signal.entry_price
+    stop, target = signal.stop_price + moved, signal.target_price + moved
+    if not geometry_ok(signal.side, price, stop, target):
+        return None, "the stop or target would be below zero"
+    return (
+        signal.model_copy(
+            update={
+                "entry_price": price,
+                "stop_price": stop,
+                "target_price": target,
+                "chosen_at_close": signal.entry_price,
+            }
+        ),
+        "",
+    )

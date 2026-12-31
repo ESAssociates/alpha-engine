@@ -191,7 +191,7 @@ def cmd_signals(
             else:
                 label = "WATCHLIST — not actionable"
             typer.echo(f"\n=== {s.symbol} — {label} ===")
-            typer.echo(f"  entry  {format_price(s.entry_price)}")
+            typer.echo(f"  entry  {format_price(s.entry_price)}  (last daily close, not live)")
             typer.echo(f"  stop   {format_price(s.stop_price)}")
             typer.echo(f"  target {format_price(s.target_price)}  (R:R {s.risk_reward:.1f})")
             typer.echo(f"  size   ${s.position_size_usd:,.0f} ({s.position_fraction:.0%})")

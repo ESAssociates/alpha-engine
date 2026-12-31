@@ -105,6 +105,25 @@ and one was correctly refused because its target fell below zero.
 **Conclusion.** Shorting is a lead worth recording on paper. It is not evidence
 for using money, and the limits above are now frozen.
 
+### Trades now begin at the live price
+
+Until now a paper trade began at the next daily open after its message, up to a
+day later. The backtest begins it right after the close it was chosen from, so
+the live record was not quite testing the tested rule, and the price on a card
+was hours old. From the evening of 31 December 2026 a trade begins at once, at
+the live price on its card. `started_at` tells the two kinds apart.
+
+This is not an improvement in results and must not be read as one. Replayed
+over the same 13 months, the shorts earned +$1,413 (before: +$1,423) and the buys
+-$1,167 (before: -$873). What it changes is that the record can now be followed
+by a person, and that it matches the backtest: on 300 random markets both
+produced the same trade every time.
+
+The danger in it is the first day, where a daily candle includes prices from
+before the trade began. Those are separated with the 4-hour candles, which added
+up exactly to the daily candle on all 474 real coin-days checked. All 111
+replayed trades were recomputed by separate code without a difference.
+
 ## Outage and live record — 2026-12-30
 
 **What happened.** The last scan ran on 5 November. GitHub then paused the schedule after 60 days without a commit, then deleted the

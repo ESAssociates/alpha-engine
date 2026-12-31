@@ -12,6 +12,7 @@ Flow per run:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -128,10 +129,7 @@ class IngestionService:
         # Drop the (possibly still-forming) last candle: incomplete bars
         # must never enter the research database.
         if candles:
-            newest = candles[-1]
-            unfinished = newest.ts + TIMEFRAME_DELTAS[timeframe] > datetime.now(timezone.utc)
-            if unfinished and timeframe == self._params.scoring.timeframe:
-                self.today[asset.symbol] = newest
+            self._remember_today(asset.symbol, candles[-1], timeframe)
             candles = candles[:-1]
         if not candles:
             return 0, 0
@@ -151,6 +149,36 @@ class IngestionService:
             chunk_size=self._params.database.upsert_chunk_size,
         )
         return written, len(issues)
+
+    # ------------------------------------------------------------------
+    def _remember_today(self, symbol: str, newest: Candle, timeframe: str) -> None:
+        """Keep the newest candle if its day is still going on."""
+        unfinished = newest.ts + TIMEFRAME_DELTAS[timeframe] > datetime.now(timezone.utc)
+        if unfinished and timeframe == self._params.scoring.timeframe:
+            self.today[symbol] = newest
+
+    def refresh_today(self, session: Session, symbols: Iterable[str]) -> dict[str, Candle]:
+        """Ask the exchange once more for these coins and return today's candles.
+
+        A full download takes minutes, so its first prices are minutes old by
+        the time a recommendation is written. This makes them seconds old. A
+        coin that cannot be reached keeps the price from the download.
+        """
+        timeframe = self._params.scoring.timeframe
+        since = datetime.now(timezone.utc) - TIMEFRAME_DELTAS[timeframe]
+        wanted = select(Asset).where(Asset.symbol.in_(sorted(set(symbols))))
+        for asset in session.scalars(wanted):
+            try:
+                candles = self._ohlcv.fetch_ohlcv(
+                    asset.exchange_symbol, timeframe, since=since,
+                    limit=self._params.market_data.fetch_limit,
+                )
+            except ProviderError as exc:
+                log.warning("%s: live price not refreshed: %s", asset.symbol, exc)
+                continue
+            if candles:
+                self._remember_today(asset.symbol, candles[-1], timeframe)
+        return self.today
 
     # ------------------------------------------------------------------
     def run(self, session: Session) -> IngestionRun:

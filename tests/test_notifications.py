@@ -11,6 +11,7 @@ from alpha_engine.notifications.telegram import (
     format_signal,
 )
 from alpha_engine.scoring.schemas import Regime, RegimeState
+from alpha_engine.signals.rules import at_live_price
 from alpha_engine.signals.schemas import TradeSignal
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -53,35 +54,44 @@ def zro_short() -> TradeSignal:
     )
 
 
-def test_a_card_uses_the_price_now_not_the_old_close() -> None:
-    card = format_signal(zro_short(), price_now=0.602, starts="1 Jan, 5:30 AM India time")
-    assert "entry   0.6020  (the price now, 6.0% above the last daily close of 0.5680)" in card
-    assert "stop    0.7100  (above entry: the loss is taken here)" in card
-    assert "target  0.3860  (below entry: the profit is taken here, R:R 2.0)" in card
-    assert "starts  1 Jan, 5:30 AM India time, at the price at that moment." in card
+def test_a_card_offers_the_live_price_not_the_old_close() -> None:
+    live, _ = at_live_price(zro_short(), 0.602)
+    card = format_signal(live, entry=0.602 * 0.9995, when="31 Dec, 5:49 PM India time")
+    assert "live price 0.6020 at 31 Dec, 5:49 PM India time" in card
+    assert "entry   0.6017  (the live price after a 0.05% trading cost)" in card
+    assert "stop    0.7097  (above entry: the loss is taken here)" in card
+    assert "target  0.3857  (below entry: the profit is taken here, R:R 2.0)" in card
+    assert "Chosen from the last daily close, 0.5680; the price has risen 6.0% since" in card
+    assert "starts" not in card
 
 
 def test_a_buy_card_moves_with_the_price_too() -> None:
-    card = format_signal(sample_signal(), price_now=49_000.0, starts="tomorrow")
-    assert "the price now, 2.0% below the last daily close of 50,000.0000" in card
+    live, _ = at_live_price(sample_signal(), 49_000.0)
+    card = format_signal(live, when="now", starts="tomorrow")
+    assert "live price 49,000.0000 at now" in card
+    assert "entry   49,000.0000\n" in card
     assert "stop    46,000.0000  (below entry: the loss is taken here)" in card
     assert "target  55,000.0000  (above entry: the profit is taken here" in card
-    same = format_signal(sample_signal(), price_now=50_001.0)
-    assert "the price now, the same as the last daily close" in same
+    assert "the price has fallen 2.0% since" in card
+    assert "starts" not in card
+    still, _ = at_live_price(sample_signal(), 50_001.0)
+    assert "the price has not moved since" in format_signal(still)
 
 
-def test_a_card_without_a_price_says_so() -> None:
+def test_a_card_without_a_live_price_says_so() -> None:
     card = format_signal(zro_short(), starts="tomorrow")
-    assert "entry   0.5680  (the last daily close; today's price was not available)" in card
+    assert "entry   0.5680  (the last daily close, NOT a live price)" in card
+    assert "live price" not in card.split("entry")[0]
 
 
-def test_only_a_trade_that_will_start_says_when() -> None:
+def test_only_a_trade_that_waits_says_when_it_starts() -> None:
     """A watchlist coin or a refused signal never starts."""
     watch = sample_signal().model_copy(update={"actionable": False})
-    assert "starts" not in format_signal(watch, starts="tomorrow", price_now=1.0)
+    assert "starts" not in format_signal(watch, starts="tomorrow")
     assert "starts" not in format_signal(sample_signal(), "book is full", starts="tomorrow")
     assert "starts" not in format_signal(zro_short(), "book is full", starts="tomorrow")
     assert "starts" in format_signal(sample_signal(), starts="tomorrow")
+    assert "starts" in format_signal(zro_short(), starts="tomorrow")
 
 
 def test_format_cycle_summary() -> None:

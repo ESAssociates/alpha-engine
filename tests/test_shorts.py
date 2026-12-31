@@ -118,7 +118,7 @@ def test_every_cost_of_a_short_is_charged(session, params) -> None:
     qty = 1_000.0 / fill
     exit_fill = (fill - 20.0) * 1.0005       # bought back a little dearer
     fees = qty * fill * 0.001 + qty * exit_fill * 0.001
-    funding = 1_000.0 * 0.0003 * 3           # signal day, fill day, exit day
+    funding = 1_000.0 * 0.0003 * 2           # the day it began and the day it ended
     assert trade.entry_price == pytest.approx(fill)
     assert trade.exit_price == pytest.approx(exit_fill)
     assert trade.fees_usd == pytest.approx(fees + funding)

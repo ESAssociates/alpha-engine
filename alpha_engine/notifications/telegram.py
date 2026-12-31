@@ -34,38 +34,52 @@ _MAX_CAPTION = 1024  # Telegram's own limit for a file caption
 # ---------------------------------------------------------------- formatting
 
 
-def _levels(signal: TradeSignal, price_now: float | None) -> list[str]:
-    """Entry, stop and target lines, worked out from the price now.
+def _levels(signal: TradeSignal, entry: float | None, when: str) -> list[str]:
+    """Price, entry, stop and target lines.
 
-    A signal is made at a daily close and may be read hours later. A card
-    that called that old close the "entry" told the owner to short a coin at
-    0.568 while it traded at 0.60. So the levels are moved to the price now,
-    exactly as the ledger moves them to the real start price, and the old
-    price is named for what it is.
+    ``entry`` is what the ledger recorded: the live price less a small trading
+    cost. The stop and target move with it, so the card and the record agree
+    to the last digit.
     """
-    if price_now is None:
-        shift, note = 0.0, "the last daily close; today's price was not available"
-    else:
-        shift = price_now - signal.entry_price
-        change = shift / signal.entry_price
-        moved = "the same as" if abs(change) < 0.0005 else (
-            f"{abs(change):.1%} {'above' if change > 0 else 'below'}"
-        )
-        note = f"the price now, {moved} the last daily close of {format_price(signal.entry_price)}"
+    lines: list[str] = []
+    note = "the last daily close, NOT a live price"
+    if signal.is_live:
+        lines.append(f"live price {format_price(signal.entry_price)}" + (f" at {when}" if when else ""))
+        note = ""
+    moved = 0.0
+    if entry is not None:
+        moved = entry - signal.entry_price
+        note = f"the live price after a {abs(moved) / signal.entry_price:.2%} trading cost"
     if signal.side is Side.SHORT:
         at_stop, at_target = "above entry: the loss", "below entry: the profit"
     else:
         at_stop, at_target = "below entry: the loss", "above entry: the profit"
     return [
-        f"entry   {format_price(signal.entry_price + shift)}  ({note})",
-        f"stop    {format_price(signal.stop_price + shift)}  ({at_stop} is taken here)",
-        f"target  {format_price(signal.target_price + shift)}  ({at_target} is taken here, "
+        *lines,
+        f"entry   {format_price(signal.entry_price + moved)}" + (f"  ({note})" if note else ""),
+        f"stop    {format_price(signal.stop_price + moved)}  ({at_stop} is taken here)",
+        f"target  {format_price(signal.target_price + moved)}  ({at_target} is taken here, "
         f"R:R {signal.risk_reward:.1f})",
     ]
 
 
+def _reasons(signal: TradeSignal) -> list[str]:
+    """Why the coin was chosen, starting with which price that was based on."""
+    reasons = list(signal.reasoning)
+    if signal.chosen_at_close is not None:
+        change = signal.entry_price / signal.chosen_at_close - 1
+        since = "has not moved" if abs(change) < 0.0005 else (
+            f"has {'risen' if change > 0 else 'fallen'} {abs(change):.1%}"
+        )
+        reasons.append(
+            f"Chosen from the last daily close, {format_price(signal.chosen_at_close)}; "
+            f"the price {since} since"
+        )
+    return [f"  - {r}" for r in reasons]
+
+
 def _start_line(starts: str) -> list[str]:
-    """When the paper trade begins, and that the numbers are not final yet."""
+    """For a trade without a live price: when it begins, and at what price."""
     if not starts:
         return []
     return [f"starts  {starts}, at the price at that moment. I will send the exact numbers then."]
@@ -75,7 +89,8 @@ def format_signal(
     signal: TradeSignal,
     declined_reason: str = "",
     warning: str = "",
-    price_now: float | None = None,
+    entry: float | None = None,
+    when: str = "",
     starts: str = "",
 ) -> str:
     """One trade card as plain text (actionable or watchlist).
@@ -89,10 +104,10 @@ def format_signal(
     any other trade in the chat, and copying one with borrowed money can
     lose more than the stop suggests, so the card says what it is first.
 
-    ``price_now`` and ``starts`` say what the coin costs at this moment and
-    when the paper trade will begin.
+    ``entry`` is the recorded entry of a trade that has begun and ``when`` the
+    time of its price. ``starts`` is for a trade that has not begun yet.
     """
-    levels = _levels(signal, price_now)
+    levels = _levels(signal, entry, when)
     if signal.side is Side.SHORT:
         return _format_short(signal, declined_reason, warning, levels, starts)
     if not signal.actionable:
@@ -101,7 +116,7 @@ def format_signal(
         header = f"[NOT TAKEN] {signal.symbol} — LONG qualified but was declined"
     else:
         header = f"{signal.symbol} — LONG  (confidence {signal.confidence:.0%})"
-    waits = signal.actionable and not declined_reason
+    waits = signal.actionable and not declined_reason and not signal.is_live
     lines = [
         header,
         *(_start_line(starts) if waits else []),
@@ -109,7 +124,7 @@ def format_signal(
         f"size    ${signal.position_size_usd:,.0f} ({signal.position_fraction:.0%} of capital)",
         f"hold    ~{signal.expected_holding_bars} bars",
         "why:",
-        *[f"  - {r}" for r in signal.reasoning],
+        *_reasons(signal),
     ]
     if declined_reason:
         lines.append(f"NOT OPENED: {declined_reason}")
@@ -124,16 +139,17 @@ def _format_short(
 ) -> str:
     """A short card. Says in words which way each price is."""
     status = f"NOT OPENED: {declined_reason}" if declined_reason else ""
+    waits = not declined_reason and not signal.is_live
     lines = [
         f"PAPER TEST — SHORT {signal.symbol}",
         warning,
         "A short earns if the price falls and loses if it rises.",
-        *([] if declined_reason else _start_line(starts)),
+        *(_start_line(starts) if waits else []),
         *levels,
         f"size    ${signal.position_size_usd:,.0f} ({signal.position_fraction:.0%} of paper capital)",
         f"hold    ~{signal.expected_holding_bars} bars",
         "why:",
-        *[f"  - {r}" for r in signal.reasoning],
+        *_reasons(signal),
         status,
         "Research signal, not financial advice.",
     ]

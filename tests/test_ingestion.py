@@ -233,3 +233,33 @@ def test_a_failed_download_leaves_no_old_price_behind(session, params) -> None:
     provider.fetch_ohlcv = broken
     assert service.run(session).status == "failed"
     assert service.today == {}
+
+
+# ---------------------------------------------------------------- asking once more
+
+
+def test_a_price_is_asked_for_again_before_it_is_used(session, params) -> None:
+    """The first coin of a full download is minutes old by the end of it."""
+    provider = LiveOHLCV()
+    service = IngestionService(provider, FakeListings(), params=params)
+    service.run(session)
+    old = service.today["BTC"].close
+    provider.candles[-1] = provider.candles[-1].model_copy(update={"close": old * 1.03})
+    today = service.refresh_today(session, ["BTC"])
+    assert today["BTC"].close == old * 1.03
+    assert today["ETH"].close == old                      # not asked for, not touched
+
+
+def test_a_coin_that_cannot_be_reached_keeps_its_last_price(session, params) -> None:
+    from alpha_engine.core.exceptions import ProviderError
+
+    provider = LiveOHLCV()
+    service = IngestionService(provider, FakeListings(), params=params)
+    service.run(session)
+    before = dict(service.today)
+
+    def broken(*args, **kwargs):
+        raise ProviderError("timeout")
+
+    provider.fetch_ohlcv = broken
+    assert service.refresh_today(session, ["BTC", "UNKNOWN"]) == before

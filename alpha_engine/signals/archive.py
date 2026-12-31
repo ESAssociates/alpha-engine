@@ -41,13 +41,13 @@ _FLOATS = (
     "signal_price", "entry_price", "exit_price", "stop_price", "target_price",
     "quantity", "size_usd", "fees_usd", "pnl_usd", "composite_at_entry", "confidence",
 )
-_TIMES = ("opened_at", "closed_at")
-_NULLABLE = {"closed_at", "exit_price", "pnl_usd"}
+_TIMES = ("opened_at", "started_at", "closed_at")
+_NULLABLE = {"started_at", "closed_at", "exit_price", "pnl_usd"}
 
 #: One row per trade. ``symbol`` replaces the database's internal asset id,
 #: which means nothing in any other database.
 TRADE_COLUMNS: tuple[str, ...] = (
-    "symbol", "side", "status", "opened_at", "closed_at",
+    "symbol", "side", "status", "opened_at", "started_at", "closed_at",
     "signal_price", "entry_price", "exit_price", "stop_price", "target_price",
     "quantity", "size_usd", "fees_usd", "pnl_usd", "bars_held", "exit_reason",
     "regime_at_entry", "composite_at_entry", "confidence", "reasoning",
@@ -56,8 +56,9 @@ TRADE_COLUMNS: tuple[str, ...] = (
 VALID_STATUSES = {"pending", "open", "closed", "expired", "invalid"}
 
 #: Columns added after the first backups were sent out, and what their
-#: absence means. A file saved before shorts existed holds only longs.
-_LATER_COLUMNS = {"side": Side.LONG.value}
+#: absence means. A file saved before shorts existed holds only longs, and
+#: one saved before live prices holds only trades that waited for an open.
+_LATER_COLUMNS = {"side": Side.LONG.value, "started_at": ""}
 
 _BACKUP_PREFIX = "alpha_engine-"
 _BACKUP_SUFFIX = ".sqlite3.gz"

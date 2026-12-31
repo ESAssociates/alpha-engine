@@ -19,6 +19,7 @@ from alpha_engine.core.display import format_time
 from alpha_engine.core.logging import get_logger
 from alpha_engine.core.side import Side
 from alpha_engine.market_data.ingestion import IngestionService
+from alpha_engine.market_data.schemas import Candle
 from alpha_engine.notifications.policy import (
     record_watchlist_sent,
     should_send_watchlist,
@@ -34,6 +35,7 @@ from alpha_engine.notifications.telegram import (
 from alpha_engine.scoring.engine import ScoringEngine
 from alpha_engine.signals.generator import SignalGenerator
 from alpha_engine.signals.paper import PaperTrader, next_start
+from alpha_engine.signals.rules import at_live_price
 from alpha_engine.signals.schemas import TradeSignal
 
 log = get_logger(__name__)
@@ -91,10 +93,22 @@ class Pipeline:
             session, scan, n_signals=len(buys)
         )
 
-        today = self._ingestion.today if self._ingestion is not None else {}
+        # Coins are chosen from finished days, but offered at the price now.
+        # An offline run has no live prices, and its trades wait for the next
+        # daily open instead.
+        today: dict[str, Candle] = {}
+        if ingested:
+            today = self._ingestion.refresh_today(
+                session, {s.symbol for s in [*signals, *watchlist]}
+            )
+        offered, refused = self._at_live_prices(signals, today)
+
         trader = PaperTrader(self._params, today=today)
         closed = trader.update(session)          # fill pending, manage open
-        opened = trader.open_from_signals(session, signals)
+        opened = trader.open_from_signals(session, offered)
+        for signal, problem in refused:
+            trader.decline(session, signal, problem)
+        session.commit()
         ledger = trader.ledger_stats(session, Side.LONG)
 
         # ---- decide what is worth saying ------------------------------
@@ -106,9 +120,14 @@ class Pipeline:
             session, trader,
             opened=len(opened) - len(opened_buys), closed=len(closed) - len(closed_buys),
         )
-        idle = not shorts and not trader.live_positions(session, Side.SHORT)
+        idle = not trader.live_positions(session, Side.SHORT)
         if short_book and self._params.shorts.enabled and idle:
-            short_book.idle_reason = generator.why_no_shorts(session, scan)
+            blocked = [(s.symbol, declined[s.symbol]) for s in shorts if s.symbol in declined]
+            short_book.idle_reason = (
+                f"{blocked[0][0]} qualified, but {blocked[0][1]}."
+                if blocked
+                else generator.why_no_shorts(session, scan)
+            )
         summary = format_cycle_summary(
             scan.regime, len(scan.scores), len(buys),
             len(opened_buys), len(closed_buys), ledger, len(watchlist),
@@ -121,27 +140,38 @@ class Pipeline:
         summary += self._price_warning(ingested, scan.regime.as_of)
         messages = [summary]
 
+        entries = {
+            symbol: trade.entry_price
+            for trade, symbol in trader.with_symbols(session, opened)
+            if trade.status == "open"
+        }
+
         def card(signal: TradeSignal, **extra: str) -> str:
-            """A card priced at this moment, with the time the trade begins."""
-            quote = today.get(signal.symbol)
+            """A card with the recorded entry, or when the trade will begin."""
             begins = next_start(signal.created_at, self._params.scoring.timeframe)
             return format_signal(
                 signal,
-                price_now=quote.close if quote else None,
+                entry=entries.get(signal.symbol) if signal.actionable else None,
+                when=format_time(signal.created_at, self._params.display),
                 starts=format_time(begins, self._params.display),
                 **extra,
             )
 
         # Buys and position events are always newsworthy.
         # A declined buy still gets a card — it is research output —
-        # but the card must say no position was opened.
-        messages.extend(card(s, declined_reason=declined.get(s.symbol, "")) for s in buys)
+        # but the card must say no position was opened. One that could not be
+        # priced gets none: its numbers would be the old ones.
+        messages.extend(
+            card(s, declined_reason=declined.get(s.symbol, ""))
+            for s in offered
+            if s.side is Side.LONG
+        )
         # The same few coins stay weakest for weeks, so a short is announced
         # once, when it opens. Repeats and refusals are in the journal.
         messages.extend(
             card(s, warning=self._params.shorts.warning)
-            for s in shorts
-            if s.symbol not in declined
+            for s in offered
+            if s.side is Side.SHORT and s.symbol not in declined
         )
         messages.extend(
             format_trade_started(t, session, format_time(when, self._params.display))
@@ -155,7 +185,9 @@ class Pipeline:
         watch_included = bool(watchlist and send_watch)
         if watch_included:
             log.info("watchlist notified: %s", why)
-            messages.extend(card(w) for w in watchlist)
+            messages.extend(
+                card(at_live_price(w, self._price(today, w.symbol))[0] or w) for w in watchlist
+            )
         elif watchlist:
             log.info("watchlist suppressed: %s", why)
             messages[0] = summary + f"\nwatchlist unchanged ({len(watchlist)} names)"
@@ -184,6 +216,29 @@ class Pipeline:
         )
         log.info("cycle done: %s", summary.model_dump())
         return summary
+
+    # ------------------------------------------------------------------
+    def _at_live_prices(
+        self, signals: list[TradeSignal], today: dict[str, Candle]
+    ) -> tuple[list[TradeSignal], list[tuple[TradeSignal, str]]]:
+        """(signals at the price now, signals that cannot be offered and why)."""
+        if self._ingestion is None:
+            return signals, []
+        offered: list[TradeSignal] = []
+        refused: list[tuple[TradeSignal, str]] = []
+        for signal in signals:
+            live, problem = at_live_price(signal, self._price(today, signal.symbol))
+            if live is None:
+                refused.append((signal, problem))
+            else:
+                offered.append(live)
+        return offered, refused
+
+    @staticmethod
+    def _price(today: dict[str, Candle], symbol: str) -> float | None:
+        """What a coin costs right now, if the exchange just told us."""
+        candle = today.get(symbol)
+        return candle.close if candle is not None else None
 
     # ------------------------------------------------------------------
     def _short_book(

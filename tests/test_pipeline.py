@@ -107,6 +107,11 @@ class _Ingestion:
     def __init__(self, status: str, today: dict | None = None) -> None:
         self._status = status
         self.today = today or {}
+        self.asked: set[str] = set()
+
+    def refresh_today(self, session, symbols):
+        self.asked = set(symbols)
+        return self.today
 
     def run(self, session):
         from types import SimpleNamespace
@@ -152,59 +157,177 @@ def _today_candle(day, open_: float, last: float):
                   low=min(open_, last) * 0.99, close=last, volume=1e6)
 
 
-def test_a_card_is_priced_now_and_the_trade_is_announced_when_it_starts(session, params) -> None:
-    """The owner was told to short ZRO at 0.568 while it traded at 0.60.
-
-    0.568 was the close at 5:30 that morning. The card must show the price at
-    the moment it is sent, and the real numbers must follow once they exist.
-    """
-    from datetime import datetime, timedelta, timezone
-
-    from sqlalchemy import select
-
+def _live_params(params):
     from alpha_engine.config.settings import DisplayParams
-    from alpha_engine.core.display import format_price, format_time
-    from alpha_engine.database.models import PaperTrade
 
-    seed_bull(session)
     p = make_scan_params(params)
     p.signals.min_composite = {"bull": 10.0, "neutral": 80.0, "bear": 101.0}
     p.signals.top_n = 1
     p.display = DisplayParams(timezone="Asia/Kolkata", label="India time")
+    return p
 
-    first = CapturingNotifier()
-    midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    Pipeline(ingestion=_Ingestion("success"), notifier=first, params=p).run(session)
+
+def _midnight():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _best_coin(session, p) -> tuple[str, float]:
+    """The coin that will be offered, and the close it is chosen from."""
+    from alpha_engine.scoring.engine import ScoringEngine
+    from alpha_engine.signals.generator import SignalGenerator
+
+    scan = ScoringEngine(p).scan(session, persist=False)
+    signal = SignalGenerator(p).generate(session, scan)[0]
+    return signal.symbol, signal.entry_price
+
+
+def _run(session, p, ingestion) -> list[str]:
+    notifier = CapturingNotifier()
+    Pipeline(ingestion=ingestion, notifier=notifier, params=p).run(session)
+    return notifier.messages
+
+
+def test_a_recommendation_is_made_and_recorded_at_the_live_price(session, params) -> None:
+    """The owner was told to short ZRO at 0.568 while it traded at 0.60.
+
+    0.568 was the close at 5:30 that morning. What a card offers must be the
+    price now, and the paper trade must begin right then at that price.
+    """
+    from sqlalchemy import select
+
+    from alpha_engine.core.display import format_price
+    from alpha_engine.database.models import PaperTrade
+
+    seed_bull(session)
+    p = _live_params(params)
+    symbol, close = _best_coin(session, p)
+    live = close * 1.01
+    ingestion = _Ingestion("success", {symbol: _today_candle(_midnight(), close, live)})
+    messages = _run(session, p, ingestion)
+
+    assert symbol in ingestion.asked                      # the price was asked for again
     trade = session.scalars(select(PaperTrade)).one()
-    close = trade.signal_price
-    assert "today's price was not available" in first.messages[1]
-    session.delete(trade)
-    session.commit()
+    assert trade.status == "open"                         # not waiting for tomorrow
+    assert trade.started_at is not None
+    assert trade.entry_price == live * 1.0005
+    card = messages[1]
+    assert f"live price {format_price(live)} at " in card
+    assert "India time" in card and "India time" in messages[0].split("\n")[1]
+    # The card and the record agree to the last digit.
+    for label, price in (("entry", trade.entry_price), ("stop", trade.stop_price),
+                         ("target", trade.target_price)):
+        assert f"{label:<8}{format_price(price)}" in card
+    assert f"last daily close, {format_price(close)}; the price has risen 1.0% since" in card
+    assert "starts" not in card
+    assert not any(m.startswith("STARTED") for m in messages)
+    assert "paper opened: 1" in messages[0]
 
-    symbol = first.messages[1].split(" ")[0]
-    second = CapturingNotifier()
-    moved = {symbol: _today_candle(midnight, close, close * 1.06)}
-    Pipeline(ingestion=_Ingestion("success", moved), notifier=second, params=p).run(session)
-    card = second.messages[1]
-    assert f"entry   {format_price(close * 1.06)}  (the price now, 6.0% above" in card
-    starts = format_time(midnight + timedelta(days=1), p.display)
-    assert starts.endswith("5:30 AM India time")
-    assert f"starts  {starts}" in card
-    assert "India time" in second.messages[0].split("\n")[1]
 
-    # The next day begins at a price of its own, and that is what is recorded.
+def test_no_live_price_means_no_recommendation(session, params) -> None:
+    from sqlalchemy import select
+
+    from alpha_engine.database.models import PaperTrade, SignalLog
+
+    seed_bull(session)
+    p = _live_params(params)
+    symbol, _ = _best_coin(session, p)
+    messages = _run(session, p, _Ingestion("success", {}))
+    assert list(session.scalars(select(PaperTrade))) == []
+    assert not any("LONG" in m for m in messages)
+    assert f"not opened: {symbol} (no live price right now)" in messages[0]
+    # Nothing is hidden: the journal has it with the reason.
+    assert session.scalars(select(SignalLog)).one().decline_reason == "no live price right now"
+
+
+def test_a_failed_download_recommends_nothing_and_asks_no_more(session, params) -> None:
+    from sqlalchemy import select
+
+    from alpha_engine.database.models import PaperTrade
+
+    seed_bull(session)
+    p = _live_params(params)
+    symbol, close = _best_coin(session, p)
+    ingestion = _Ingestion("failed", {symbol: _today_candle(_midnight(), close, close)})
+    messages = _run(session, p, ingestion)
+    assert ingestion.asked == set()
+    assert list(session.scalars(select(PaperTrade))) == []
+    assert "WARNING: new prices could not be downloaded" in messages[0]
+
+
+def test_a_price_that_ran_past_the_stop_is_not_offered(session, params) -> None:
+    """The reason for the trade has already been proven wrong."""
+    from sqlalchemy import select
+
+    from alpha_engine.database.models import PaperTrade
+
+    seed_bull(session)
+    p = _live_params(params)
+    symbol, close = _best_coin(session, p)
+    crashed = {symbol: _today_candle(_midnight(), close, close * 0.5)}
+    messages = _run(session, p, _Ingestion("success", crashed))
+    assert list(session.scalars(select(PaperTrade))) == []
+    assert f"{symbol} (the price has already passed the stop)" in messages[0]
+
+
+def test_a_refused_buy_is_still_shown_at_the_live_price(session, params) -> None:
+    from alpha_engine.core.display import format_price
+
+    seed_bull(session)
+    p = _live_params(params)
+    symbol, close = _best_coin(session, p)
+    p.risk.max_concurrent_positions = 0                   # the book is always full
+    live = close * 1.01
+    card = next(
+        m for m in _run(session, p, _Ingestion(
+            "success", {symbol: _today_candle(_midnight(), close, live)}))
+        if m.startswith("[NOT TAKEN]")
+    )
+    assert f"live price {format_price(live)} at" in card
+    assert f"entry   {format_price(live)}\n" in card
+    assert "NOT OPENED" in card
+
+
+def test_without_a_download_a_trade_waits_and_says_so(session, params) -> None:
+    """Offline runs have no live price, so the old way is kept for them."""
+    from sqlalchemy import select
+
+    from alpha_engine.database.models import PaperTrade
+
+    seed_bull(session)
+    p = _live_params(params)
+    card = _run(session, p, None)[1]
     trade = session.scalars(select(PaperTrade)).one()
-    third = CapturingNotifier()
-    opened = {symbol: _today_candle(midnight + timedelta(days=1), close * 1.10, close * 1.11)}
-    Pipeline(ingestion=_Ingestion("success", opened), notifier=third, params=p).run(session)
-    started = [m for m in third.messages if m.startswith("STARTED")]
+    assert (trade.status, trade.started_at) == ("pending", None)
+    assert "NOT a live price" in card
+    assert "starts  " in card and "5:30 AM India time" in card
+
+
+def test_a_trade_that_waited_is_announced_when_it_starts(session, params) -> None:
+    """Those already waiting when live prices arrived still begin at the open."""
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from alpha_engine.core.display import format_price
+    from alpha_engine.database.models import PaperTrade
+
+    seed_bull(session)
+    p = _live_params(params)
+    _run(session, p, None)
+    trade = session.scalars(select(PaperTrade)).one()
+    symbol, close = _best_coin(session, p)
+    tomorrow = _midnight() + timedelta(days=1)
+    opened = {symbol: _today_candle(tomorrow, close * 1.10, close * 1.11)}
+    messages = _run(session, p, _Ingestion("success", opened))
+    started = [m for m in messages if m.startswith("STARTED")]
     assert len(started) == 1
     assert started[0].startswith(f"STARTED {symbol} — paper trade")
     assert trade.entry_price == close * 1.10 * 1.0005
     for price in (trade.entry_price, trade.stop_price, trade.target_price):
         assert format_price(price) in started[0]
-    assert f"started {starts}" in started[0]
+    assert "5:30 AM India time. These numbers are final." in started[0]
     # Announced once.
-    fourth = CapturingNotifier()
-    Pipeline(ingestion=_Ingestion("success", opened), notifier=fourth, params=p).run(session)
-    assert not any(m.startswith("STARTED") for m in fourth.messages)
+    again = _run(session, p, _Ingestion("success", opened))
+    assert not any(m.startswith("STARTED") for m in again)

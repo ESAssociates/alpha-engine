@@ -133,8 +133,12 @@ class PaperTrade(Base):
     side: Mapped[str] = mapped_column(String(8), default="long", server_default="long")
 
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    #: Price at the moment the signal formed (a bar CLOSE). Kept for
-    #: analysis of the gap between decision price and achievable fill.
+    #: When the trade began, if it began at a live price. Empty for a trade
+    #: that waited for the next daily open, as all did until 31 December 2026.
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Price the trade was offered at: the live price, or the last daily
+    #: close for a trade that waited for the next open. Kept for analysis of
+    #: the gap between the offered and the achieved price.
     signal_price: Mapped[float] = mapped_column(Float, default=0.0)
     #: Actual fill price including slippage. Zero while pending.
     entry_price: Mapped[float] = mapped_column(Float)

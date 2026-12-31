@@ -97,5 +97,5 @@ def funding_cost(
     """
     if side is Side.LONG or bps_per_day <= 0:
         return 0.0
-    days = max((closed - opened).days, 0) + 1
+    days = max((closed.date() - opened.date()).days, 0) + 1
     return notional_usd * bps_per_day / 10_000.0 * days
