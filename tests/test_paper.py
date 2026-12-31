@@ -17,7 +17,7 @@ from sqlalchemy import select
 from alpha_engine.database.models import Asset
 from alpha_engine.database.repository import upsert_asset, upsert_bars
 from alpha_engine.market_data.schemas import Candle
-from alpha_engine.signals.paper import PaperTrader
+from alpha_engine.signals.paper import PaperTrader, next_start
 from alpha_engine.signals.schemas import TradeSignal
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -941,3 +941,118 @@ def test_journalling_failure_never_blocks_a_trade(session, params) -> None:
     finally:
         paper_mod.SignalLog = original
     assert len(opened) == 1, "the trade must still be opened"
+
+
+# ---------------------------------------------------------------- starting on time
+
+
+def _day(offset: int, open_: float, high: float, low: float, close: float) -> Candle:
+    return Candle(ts=T0 + timedelta(days=offset), open=open_, high=high, low=low,
+                  close=close, volume=1000.0)
+
+
+def test_a_trade_starts_as_soon_as_its_day_begins(session, params) -> None:
+    """The opening price is final at once. Waiting a day for it helps nobody."""
+    seed(session, "AAA")
+    PaperTrader(params).open_from_signals(session, [make_signal()])
+    asset = session.scalar(select(Asset).where(Asset.symbol == "AAA"))
+    upsert_bars(session, asset.id, "1d", [_day(0, 99, 101, 98, 100)])     # the signal's own day
+    trader = PaperTrader(params, today={"AAA": _day(1, 108, 112, 107, 111)})
+    assert trader.update(session) == []
+    trade = trader.open_positions(session)[0]
+    assert trade.entry_price == pytest.approx(108 * 1.0005)
+    assert trader.last_started == [(trade, T0 + timedelta(days=1))]
+    # Announced once: the next update starts nothing.
+    trader.update(session)
+    assert trader.last_started == []
+
+
+def test_a_day_already_running_when_the_signal_came_cannot_start_it(session, params) -> None:
+    """Its opening price was in the past. Using it would be buying with hindsight."""
+    seed(session, "AAA")
+    later = make_signal().model_copy(update={"created_at": datetime.now(timezone.utc)})
+    midnight = later.created_at.replace(hour=0, minute=0, second=0, microsecond=0)
+    trader = PaperTrader(params, today={"AAA": _day(0, 90, 101, 89, 100).model_copy(
+        update={"ts": midnight})})
+    asset = session.scalar(select(Asset).where(Asset.symbol == "AAA"))
+    upsert_bars(session, asset.id, "1d", [_day(0, 99, 101, 98, 100)])
+    trader.open_from_signals(session, [later])
+    trader.update(session)
+    assert len(trader.pending_positions(session)) == 1
+    assert trader.last_started == []
+
+
+def test_starting_on_time_does_not_change_the_record(params, monkeypatch) -> None:
+    """Same prices, seen early or a day late: every trade must come out identical."""
+    import numpy as np
+
+    from alpha_engine.database.models import PaperTrade
+    from tests.conftest import _fresh_factory
+
+    class Clock(datetime):
+        """A waiting trade expires by the clock, so the clock must follow the story."""
+
+        moment = T0
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.moment
+
+    monkeypatch.setattr("alpha_engine.signals.paper.datetime", Clock)
+    rng = np.random.default_rng(3)
+    close = 100 + np.cumsum(rng.normal(0, 4, 40))
+    opens = np.r_[100.0, close[:-1]] + rng.normal(0, 1, 40)
+    days = [
+        _day(i + 1, float(o), float(max(o, c) + rng.uniform(0, 4)),
+             float(min(o, c) - rng.uniform(0, 4)), float(c))
+        for i, (o, c) in enumerate(zip(opens, close, strict=True))
+    ]
+    records = []
+    for prompt in (False, True):
+        with _fresh_factory()() as s:
+            seed(s, "AAA")
+            asset = s.scalar(select(Asset).where(Asset.symbol == "AAA"))
+            upsert_bars(s, asset.id, "1d", [_day(0, 99, 101, 98, 100)])
+            for i, today in enumerate(days):
+                Clock.moment = T0 + timedelta(days=i + 1, minutes=17)  # the day has just begun
+                trader = PaperTrader(params, today={"AAA": today} if prompt else None)
+                trader.update(s)
+                trader.open_from_signals(
+                    s, [make_signal().model_copy(update={"created_at": Clock.moment})]
+                )
+                upsert_bars(s, asset.id, "1d", [today])            # and now it has ended
+                s.commit()
+            records.append([
+                (t.opened_at, t.entry_price, t.stop_price, t.target_price, t.closed_at,
+                 t.exit_price, t.exit_reason, t.bars_held, t.pnl_usd)
+                for t in s.scalars(select(PaperTrade).where(PaperTrade.status == "closed"))
+            ])
+    late, prompt = records
+    assert len(late) >= 3
+    assert prompt == late
+
+
+def test_open_trades_are_valued_at_the_price_now(session, frictionless, params) -> None:
+    seed(session, "AAA")
+    frictionless.open_from_signals(session, [make_signal()])
+    add_bars(session, "AAA", [(100, 101, 99, 100)])
+    frictionless.update(session)
+    assert frictionless.open_position_marks(session) == [("AAA", pytest.approx(0.0))]
+
+    p = params.model_copy(deep=True)
+    p.backtest.fee_bps_per_side = p.backtest.slippage_bps = 0.0
+    now = PaperTrader(p, today={"AAA": _day(2, 100, 108, 99, 107)})
+    assert now.open_position_marks(session) == [("AAA", pytest.approx(70.0))]     # 10 units
+    # An older candle than the stored close is not "now".
+    stale = PaperTrader(p, today={"AAA": _day(0, 50, 51, 49, 50)})
+    assert stale.open_position_marks(session) == [("AAA", pytest.approx(0.0))]
+
+
+@pytest.mark.parametrize(("signalled", "starts"), [
+    (timedelta(minutes=17), timedelta(days=1)),
+    (timedelta(hours=23, minutes=59), timedelta(days=1)),
+    (timedelta(0), timedelta(days=1)),              # exactly at the open: that price is gone
+    (timedelta(days=1, seconds=1), timedelta(days=2)),
+])
+def test_a_trade_starts_at_the_next_daily_open(signalled, starts) -> None:
+    assert next_start(T0 + signalled, "1d") == T0 + starts

@@ -18,6 +18,12 @@ experiment must not change the record it is compared with. So shorts have
 their own position limit and their own statistics, they give way to buys
 when the two together would use too much capital, and a buy is never
 refused because of an open short on some other coin.
+
+Today's unfinished candle may be supplied. Its opening price is final once the
+day has begun, so a waiting trade can start on time instead of a day later,
+at the same price. Its latest price values the open trades. Exits still wait
+for the day to end: closing one early would free the coin while the signal
+that opened it is still standing, and it would be opened again at once.
 """
 
 from __future__ import annotations
@@ -45,6 +51,8 @@ from alpha_engine.core.side import (
     target_price,
 )
 from alpha_engine.database.models import Asset, PaperTrade, SignalLog
+from alpha_engine.market_data.quality import TIMEFRAME_DELTAS
+from alpha_engine.market_data.schemas import Candle
 from alpha_engine.risk.concentration import check_concentration
 from alpha_engine.risk.sizing import portfolio_capacity
 from alpha_engine.signals.schemas import TradeSignal
@@ -55,10 +63,19 @@ log = get_logger(__name__)
 class PaperTrader:
     """Opens and manages simulated positions from signals."""
 
-    def __init__(self, params: Parameters | None = None) -> None:
+    def __init__(
+        self, params: Parameters | None = None, today: dict[str, Candle] | None = None
+    ) -> None:
+        """Args:
+        params: Configuration root.
+        today: Unfinished candle per coin, if the caller has just fetched it.
+        """
         self._params = params or get_parameters()
+        self._today = today or {}
         #: (symbol, reason) for signals the last call declined to open.
         self.last_skips: list[tuple[str, str]] = []
+        #: Trades that got their real entry price in the last update, and when.
+        self.last_started: list[tuple[PaperTrade, datetime]] = []
         costs = self._params.backtest
         self._fee = costs.fee_bps_per_side / 10_000.0
         self._slip = costs.slippage_bps / 10_000.0
@@ -217,6 +234,7 @@ class PaperTrader:
         """
         tf = timeframe or self._params.scoring.timeframe
         closed: list[PaperTrade] = []
+        self.last_started = []
 
         now = datetime.now(timezone.utc)
         max_pending = timedelta(hours=self._params.risk.max_pending_hours)
@@ -260,13 +278,18 @@ class PaperTrader:
     # ------------------------------------------------------------------
     def _try_fill(self, trade: PaperTrade, df: pd.DataFrame, symbol: str) -> bool:
         """Fill a pending trade at the first bar opening after the signal."""
-        after = df[df["ts"] > _aware(trade.opened_at)]
-        if after.empty:
-            return False  # next bar has not printed yet; stay pending
+        signalled = _aware(trade.opened_at)
+        after = df[df["ts"] > signalled]
+        today = self._today.get(symbol)
+        if not after.empty:
+            started, opening = after.iloc[0]["ts"], float(after.iloc[0]["open"])
+        elif today is not None and today.ts > signalled:
+            started, opening = today.ts, today.open
+        else:
+            return False  # the next bar has not begun yet; stay pending
 
         side = Side(trade.side)
-        bar = after.iloc[0]
-        fill = entry_fill(side, float(bar["open"]), self._slip)
+        fill = entry_fill(side, opening, self._slip)
         if fill <= 0:
             return False
 
@@ -294,6 +317,7 @@ class PaperTrader:
         trade.fees_usd = quantity * fill * self._fee
         trade.status = "open"
         trade.bars_held = 0
+        self.last_started.append((trade, started))
 
         gap_pct = (fill / trade.signal_price - 1) * 100
         log.info(
@@ -378,10 +402,8 @@ class PaperTrader:
         winners early and the losers never, and it looks better the
         longer the losers are held.
 
-        Open positions are marked to the latest close so the message can
-        state both numbers. Marks use the last stored bar, so they are as
-        stale as the most recent ingestion — acceptable for a paper
-        ledger, and stated rather than hidden.
+        Open positions are marked to the price now, when today's candle was
+        supplied, and otherwise to the last stored close.
         """
         rows = self._with_status(session, ("closed",), side)
         # Only "closed" counts as a trading outcome; "expired" and
@@ -473,12 +495,15 @@ class PaperTrader:
                 continue
             if df.empty:
                 continue
-            mark = float(df["close"].iloc[-1])
+            mark, marked_at = float(df["close"].iloc[-1]), df["ts"].iloc[-1]
+            today = self._today.get(asset.symbol)
+            if today is not None and today.ts > marked_at:
+                mark, marked_at = today.close, today.ts
             # The exit fee is charged against the mark: a position closed
             # here would pay it, so excluding it flatters every holding. A
             # short would also owe the funding it has run up so far.
             exit_costs = trade.quantity * mark * self._fee + self._funding_so_far(
-                trade, df["ts"].iloc[-1]
+                trade, marked_at
             )
             gross = gross_pnl(Side(trade.side), trade.entry_price, mark, trade.quantity)
             marks.append((asset.symbol, gross - exit_costs))
@@ -497,6 +522,14 @@ class PaperTrader:
             return 0.0, 0
         marks = self.open_position_marks(session, side)
         return sum(pnl for _, pnl in marks), len(marks)
+
+
+def next_start(signalled: datetime, timeframe: str) -> datetime:
+    """When a trade signalled at this moment will start: the next bar's open."""
+    step = TIMEFRAME_DELTAS[timeframe]
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return epoch + ((signalled - epoch) // step + 1) * step
+
 
 def _aware(dt: datetime) -> datetime:
     """SQLite drops tzinfo; restore UTC so comparisons are safe."""

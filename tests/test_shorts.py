@@ -322,7 +322,7 @@ def test_the_short_line_leaves_out_what_does_not_exist_yet() -> None:
         marks=[("CHZ", 35.2)],
     ))
     assert "4 closed, win rate 25%, realized $-120.10, open ones now $35.20" in full
-    assert "this time: 1 opened, 2 closed" in full
+    assert "this time: 1 new, 2 closed" in full
     assert "short on: CHZ +35.20" in full
 
 
@@ -333,8 +333,8 @@ def test_the_message_says_in_words_why_nothing_is_bought(session, params) -> Non
     notifier = CapturingNotifier()
     summary = Pipeline(notifier=notifier, params=p).run(session)
     text = notifier.messages[0]
-    assert "NOT BUYING: the market is falling. Bitcoin is at" in text
-    assert "Buying can start again once Bitcoin closes above that average." in text
+    assert "NOT BUYING: the market is falling. Bitcoin's last daily close was" in text
+    assert "Buying can start again once it closes above that average." in text
     assert summary.n_signals == summary.n_paper_opened == 0       # these count buys only
     assert summary.n_shorts_opened == 2
     assert "shorts (paper test only): 0 open, 2 waiting to start, 0 closed" in text

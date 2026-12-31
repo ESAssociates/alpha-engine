@@ -72,9 +72,10 @@ class SignalGenerator:
         if rule.blocked_in(market.regime.value):
             days = self._params.regime.sma_slow
             return (
-                f"the market is falling. Bitcoin is at {market.close:,.0f}, below its "
-                f"{days}-day average of {market.sma_slow:,.0f}. Buying can start again "
-                f"once Bitcoin closes above that average."
+                f"the market is falling. Bitcoin's last daily close was "
+                f"{market.close:,.0f}, below its {days}-day average of "
+                f"{market.sma_slow:,.0f}. Buying can start again once it closes above "
+                f"that average."
             )
         if not scan.scores:
             return "no coin could be scored"

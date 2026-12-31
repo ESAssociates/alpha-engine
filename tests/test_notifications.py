@@ -40,6 +40,50 @@ def test_format_signal_contains_all_trade_card_fields() -> None:
         assert token in text, f"missing {token!r}"
 
 
+def zro_short() -> TradeSignal:
+    """The card that prompted this: chosen at 0.568, read while it traded at 0.602."""
+    from alpha_engine.core.side import Side
+
+    return TradeSignal(
+        symbol="ZRO", side=Side.SHORT, created_at=T0, regime="bear",
+        entry_price=0.568, stop_price=0.676, target_price=0.352,
+        risk_reward=2.0, composite_score=74.5, confidence=0.0,
+        position_size_usd=526.0, position_fraction=0.053, expected_holding_bars=20,
+        reasoning=["Short score 75 of 100"],
+    )
+
+
+def test_a_card_uses_the_price_now_not_the_old_close() -> None:
+    card = format_signal(zro_short(), price_now=0.602, starts="1 Jan, 5:30 AM India time")
+    assert "entry   0.6020  (the price now, 6.0% above the last daily close of 0.5680)" in card
+    assert "stop    0.7100  (above entry: the loss is taken here)" in card
+    assert "target  0.3860  (below entry: the profit is taken here, R:R 2.0)" in card
+    assert "starts  1 Jan, 5:30 AM India time, at the price at that moment." in card
+
+
+def test_a_buy_card_moves_with_the_price_too() -> None:
+    card = format_signal(sample_signal(), price_now=49_000.0, starts="tomorrow")
+    assert "the price now, 2.0% below the last daily close of 50,000.0000" in card
+    assert "stop    46,000.0000  (below entry: the loss is taken here)" in card
+    assert "target  55,000.0000  (above entry: the profit is taken here" in card
+    same = format_signal(sample_signal(), price_now=50_001.0)
+    assert "the price now, the same as the last daily close" in same
+
+
+def test_a_card_without_a_price_says_so() -> None:
+    card = format_signal(zro_short(), starts="tomorrow")
+    assert "entry   0.5680  (the last daily close; today's price was not available)" in card
+
+
+def test_only_a_trade_that_will_start_says_when() -> None:
+    """A watchlist coin or a refused signal never starts."""
+    watch = sample_signal().model_copy(update={"actionable": False})
+    assert "starts" not in format_signal(watch, starts="tomorrow", price_now=1.0)
+    assert "starts" not in format_signal(sample_signal(), "book is full", starts="tomorrow")
+    assert "starts" not in format_signal(zro_short(), "book is full", starts="tomorrow")
+    assert "starts" in format_signal(sample_signal(), starts="tomorrow")
+
+
 def test_format_cycle_summary() -> None:
     text = format_cycle_summary(
         sample_regime(), 42, 3, 2, 1,

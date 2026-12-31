@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from alpha_engine.config.settings import DisplayParams
+from alpha_engine.core.display import format_time
 from alpha_engine.database.models import NotificationState
 
 WATCHLIST_KEY = "watchlist_fingerprint"
@@ -89,7 +91,11 @@ def record_watchlist_sent(
     session.commit()
 
 
-def heartbeat_line(now: datetime | None = None) -> str:
+def heartbeat_line(
+    now: datetime | None = None, display: DisplayParams | None = None
+) -> str:
     """Timestamp every message so a missing run is visible as absence."""
     current = datetime.now(timezone.utc) if now is None else now
-    return f"run: {current:%Y-%m-%d %H:%M UTC}"
+    if display is None:
+        return f"run: {current:%Y-%m-%d %H:%M UTC}"
+    return f"run: {format_time(current, display)}"

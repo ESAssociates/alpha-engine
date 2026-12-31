@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -292,6 +293,22 @@ class RiskParams(BaseModel):
     max_pending_hours: int = Field(default=48, ge=1)
 
 
+class DisplayParams(BaseModel):
+    """How times are shown to a person. Everything is stored in UTC."""
+
+    timezone: str = "UTC"
+    label: str = "UTC"
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown timezone '{v}'") from exc
+        return v
+
+
 class Parameters(BaseModel):
     """Root of all YAML-defined research parameters."""
 
@@ -311,6 +328,7 @@ class Parameters(BaseModel):
     concentration: ConcentrationParams
     data_gate: DataGateParams
     risk: RiskParams
+    display: DisplayParams = Field(default_factory=DisplayParams)
     strategies: dict[str, dict] = Field(default_factory=dict)
 
     @model_validator(mode="after")

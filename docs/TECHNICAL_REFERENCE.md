@@ -336,6 +336,13 @@ are USD-dominant — the same configuration must produce a full universe on
 either. Before this existed, Kraken yielded 24 assets where Binance yielded
 hundreds.
 
+### 5.4b Today's price
+
+The newest candle of every download is unfinished, so it is never stored or
+scored. `IngestionService.today` keeps it in memory until the end of the cycle,
+for three uses: the price shown on a card, the price that open paper trades are
+valued at, and the opening price a waiting trade starts at (§12.1).
+
 ### 5.5 Ingestion orchestration
 
 `ingestion.py::IngestionService.run(session)`:
@@ -745,8 +752,8 @@ whether any conclusion drawn from it is meaningful.
 ```
 signal formed (bar close)
    → PaperTrade(status="pending", signal_price=close, entry_price=0)
-      → next bar prints
-         → fill at open × (1 + slippage), status="open"
+      → the next bar begins; its opening price is final at once
+         → fill at open × (1 + slippage), status="open", STARTED message
             → stop / target / time stop
                → status="closed", pnl net of all costs
 ```
@@ -992,9 +999,16 @@ per day.
 |---------|------|
 | Buy signals | Always send — rare and consequential |
 | Shorts | Once, when opened. Labelled as a paper test, with `shorts.warning` on top. Refusals are in the journal only |
+| Paper trade started | Once, with the final entry, stop and target |
 | Position closes | Always send |
 | Watchlist cards | Send when the symbol **set** changes, or once per calendar day, whichever comes first |
-| Heartbeat | Every message carries `run: YYYY-MM-DD HH:MM UTC` |
+| Heartbeat | Every message carries the time of the run, in `display.timezone` |
+
+A signal is made at a daily close but may be read hours later. Cards therefore
+show the price now, with the stop and target moved to it by the same distances
+the ledger will use, and name the old close for what it is. Until 31 December
+2026 the old close was printed as the "entry", and a card offered ZRO at 0.568
+while it traded at 0.60.
 
 The fingerprint is a SHA-256 prefix of the sorted symbol list, so ordering and
 score drift do not trigger resends. The heartbeat means a silent day is
@@ -1224,6 +1238,10 @@ liquidity: `window` 30
 `max_position_fraction` 0.25 · `max_concurrent_positions` 5 ·
 `max_total_exposure_fraction` 0.80 · `max_holding_bars` 30 ·
 `max_pending_hours` 48
+
+### display
+`timezone` Asia/Kolkata · `label` "India time". Messages only; everything is
+stored and calculated in UTC.
 
 ### strategies.ma_cross
 `fast_period` 20 · `slow_period` 50 · `atr_period` 14 ·

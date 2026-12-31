@@ -269,6 +269,11 @@ risk:
   # expire rather than reserve exposure and block its symbol forever.
   max_pending_hours: 48
 
+display:
+  # Times in messages. Everything is stored and calculated in UTC.
+  timezone: "Asia/Kolkata"
+  label: "India time"
+
 strategies:
   # Baseline reference strategy — exists to validate the engine and provide
   # a performance floor. It is NOT a recommendation.

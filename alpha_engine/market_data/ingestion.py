@@ -23,7 +23,12 @@ from alpha_engine.core.logging import get_logger
 from alpha_engine.database.models import Asset, IngestionRun, PaperTrade
 from alpha_engine.database.repository import latest_bar_ts, upsert_asset, upsert_bars
 from alpha_engine.market_data.base import ListingsProvider, OHLCVProvider
-from alpha_engine.market_data.quality import has_blocking_errors, validate_series
+from alpha_engine.market_data.quality import (
+    TIMEFRAME_DELTAS,
+    has_blocking_errors,
+    validate_series,
+)
+from alpha_engine.market_data.schemas import Candle
 from alpha_engine.market_data.universe import filter_universe, resolve_pairs
 
 log = get_logger(__name__)
@@ -41,6 +46,10 @@ class IngestionService:
         self._ohlcv = ohlcv_provider
         self._listings = listings_provider
         self._params = params or get_parameters()
+        #: Today's unfinished candle per coin, from the latest run. It says
+        #: what a coin costs right now. It is never stored or scored, because
+        #: everything about it except its opening price can still change.
+        self.today: dict[str, Candle] = {}
 
     # ------------------------------------------------------------------
     def sync_universe(self, session: Session) -> list[Asset]:
@@ -119,6 +128,10 @@ class IngestionService:
         # Drop the (possibly still-forming) last candle: incomplete bars
         # must never enter the research database.
         if candles:
+            newest = candles[-1]
+            unfinished = newest.ts + TIMEFRAME_DELTAS[timeframe] > datetime.now(timezone.utc)
+            if unfinished and timeframe == self._params.scoring.timeframe:
+                self.today[asset.symbol] = newest
             candles = candles[:-1]
         if not candles:
             return 0, 0
@@ -142,6 +155,7 @@ class IngestionService:
     # ------------------------------------------------------------------
     def run(self, session: Session) -> IngestionRun:
         """Execute a full ingestion cycle and record the audit row."""
+        self.today = {}
         run = IngestionRun(started_at=datetime.now(timezone.utc))
         session.add(run)
         session.flush()

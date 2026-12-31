@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from alpha_engine.config import Parameters, get_parameters
+from alpha_engine.core.display import format_time
 from alpha_engine.core.logging import get_logger
 from alpha_engine.core.side import Side
 from alpha_engine.market_data.ingestion import IngestionService
@@ -28,10 +29,11 @@ from alpha_engine.notifications.telegram import (
     format_cycle_summary,
     format_position_event,
     format_signal,
+    format_trade_started,
 )
 from alpha_engine.scoring.engine import ScoringEngine
 from alpha_engine.signals.generator import SignalGenerator
-from alpha_engine.signals.paper import PaperTrader
+from alpha_engine.signals.paper import PaperTrader, next_start
 from alpha_engine.signals.schemas import TradeSignal
 
 log = get_logger(__name__)
@@ -89,7 +91,8 @@ class Pipeline:
             session, scan, n_signals=len(buys)
         )
 
-        trader = PaperTrader(self._params)
+        today = self._ingestion.today if self._ingestion is not None else {}
+        trader = PaperTrader(self._params, today=today)
         closed = trader.update(session)          # fill pending, manage open
         opened = trader.open_from_signals(session, signals)
         ledger = trader.ledger_stats(session, Side.LONG)
@@ -113,22 +116,36 @@ class Pipeline:
             open_marks=trader.open_position_marks(session, Side.LONG),
             no_buys="" if buys else generator.why_no_buys(scan),
             shorts=short_book,
+            display=self._params.display,
         )
         summary += self._price_warning(ingested, scan.regime.as_of)
         messages = [summary]
 
+        def card(signal: TradeSignal, **extra: str) -> str:
+            """A card priced at this moment, with the time the trade begins."""
+            quote = today.get(signal.symbol)
+            begins = next_start(signal.created_at, self._params.scoring.timeframe)
+            return format_signal(
+                signal,
+                price_now=quote.close if quote else None,
+                starts=format_time(begins, self._params.display),
+                **extra,
+            )
+
         # Buys and position events are always newsworthy.
         # A declined buy still gets a card — it is research output —
         # but the card must say no position was opened.
-        messages.extend(
-            format_signal(s, declined_reason=declined.get(s.symbol, "")) for s in buys
-        )
+        messages.extend(card(s, declined_reason=declined.get(s.symbol, "")) for s in buys)
         # The same few coins stay weakest for weeks, so a short is announced
         # once, when it opens. Repeats and refusals are in the journal.
         messages.extend(
-            format_signal(s, warning=self._params.shorts.warning)
+            card(s, warning=self._params.shorts.warning)
             for s in shorts
             if s.symbol not in declined
+        )
+        messages.extend(
+            format_trade_started(t, session, format_time(when, self._params.display))
+            for t, when in trader.last_started
         )
         messages.extend(format_position_event(t, session) for t in closed)
 
@@ -138,7 +155,7 @@ class Pipeline:
         watch_included = bool(watchlist and send_watch)
         if watch_included:
             log.info("watchlist notified: %s", why)
-            messages.extend(format_signal(w) for w in watchlist)
+            messages.extend(card(w) for w in watchlist)
         elif watchlist:
             log.info("watchlist suppressed: %s", why)
             messages[0] = summary + f"\nwatchlist unchanged ({len(watchlist)} names)"

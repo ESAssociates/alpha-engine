@@ -176,3 +176,60 @@ def test_one_coin_failing_is_still_a_success(session, params) -> None:
     run = IngestionService(HalfDeadExchange(), FakeListings(), params=params).run(session)
     assert run.status == "success"
     assert run.quality_issues >= 1
+
+
+# ---------------------------------------------------------------- today's unfinished candle
+
+
+class LiveOHLCV(FakeOHLCV):
+    """A real exchange: the last candle belongs to a period still going on."""
+
+    def __init__(self, n: int = 40, step: timedelta = timedelta(days=1)) -> None:
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        current = epoch + (datetime.now(timezone.utc) - epoch) // step * step
+        self.candles = make_candles(n, start=current - step * (n - 1), step=step)
+
+
+def test_todays_candle_is_kept_for_messages_but_never_stored(session, params) -> None:
+    provider = LiveOHLCV()
+    service = IngestionService(provider, FakeListings(), params=params)
+    service.run(session)
+    unfinished = provider.candles[-1]
+    assert service.today == {"BTC": unfinished, "ETH": unfinished}
+    stored = {bar.ts.replace(tzinfo=timezone.utc) for bar in session.query(OHLCVBar)}
+    assert unfinished.ts not in stored
+    assert provider.candles[-2].ts in stored
+
+
+def test_a_finished_candle_is_never_called_today(session, params) -> None:
+    """A thinly traded coin may have no candle for today yet."""
+    service = IngestionService(FakeOHLCV(), FakeListings(), params=params)
+    service.run(session)
+    assert service.today == {}
+
+
+def test_only_the_scored_timeframe_sets_todays_candle(session, params) -> None:
+    """A four-hour candle opens at a different price from the day."""
+    params.market_data.timeframes = ["4h"]
+    params.market_data.backfill_days = {"4h": 100}
+    provider = LiveOHLCV(step=timedelta(hours=4))
+    service = IngestionService(provider, FakeListings(), params=params)
+    assert service.run(session).bars_written > 0
+    assert service.today == {}
+
+
+def test_a_failed_download_leaves_no_old_price_behind(session, params) -> None:
+    """Showing yesterday's quote as the price now would repeat the mistake."""
+    from alpha_engine.core.exceptions import ProviderError
+
+    provider = LiveOHLCV()
+    service = IngestionService(provider, FakeListings(), params=params)
+    service.run(session)
+    assert service.today
+
+    def broken(*args, **kwargs):
+        raise ProviderError("exchange down")
+
+    provider.fetch_ohlcv = broken
+    assert service.run(session).status == "failed"
+    assert service.today == {}

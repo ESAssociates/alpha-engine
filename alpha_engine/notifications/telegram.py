@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from alpha_engine.config import get_settings
+from alpha_engine.config.settings import DisplayParams
 from alpha_engine.core.display import format_price
 from alpha_engine.core.logging import get_logger
 from alpha_engine.core.side import Side, risk_per_unit
@@ -33,7 +34,50 @@ _MAX_CAPTION = 1024  # Telegram's own limit for a file caption
 # ---------------------------------------------------------------- formatting
 
 
-def format_signal(signal: TradeSignal, declined_reason: str = "", warning: str = "") -> str:
+def _levels(signal: TradeSignal, price_now: float | None) -> list[str]:
+    """Entry, stop and target lines, worked out from the price now.
+
+    A signal is made at a daily close and may be read hours later. A card
+    that called that old close the "entry" told the owner to short a coin at
+    0.568 while it traded at 0.60. So the levels are moved to the price now,
+    exactly as the ledger moves them to the real start price, and the old
+    price is named for what it is.
+    """
+    if price_now is None:
+        shift, note = 0.0, "the last daily close; today's price was not available"
+    else:
+        shift = price_now - signal.entry_price
+        change = shift / signal.entry_price
+        moved = "the same as" if abs(change) < 0.0005 else (
+            f"{abs(change):.1%} {'above' if change > 0 else 'below'}"
+        )
+        note = f"the price now, {moved} the last daily close of {format_price(signal.entry_price)}"
+    if signal.side is Side.SHORT:
+        at_stop, at_target = "above entry: the loss", "below entry: the profit"
+    else:
+        at_stop, at_target = "below entry: the loss", "above entry: the profit"
+    return [
+        f"entry   {format_price(signal.entry_price + shift)}  ({note})",
+        f"stop    {format_price(signal.stop_price + shift)}  ({at_stop} is taken here)",
+        f"target  {format_price(signal.target_price + shift)}  ({at_target} is taken here, "
+        f"R:R {signal.risk_reward:.1f})",
+    ]
+
+
+def _start_line(starts: str) -> list[str]:
+    """When the paper trade begins, and that the numbers are not final yet."""
+    if not starts:
+        return []
+    return [f"starts  {starts}, at the price at that moment. I will send the exact numbers then."]
+
+
+def format_signal(
+    signal: TradeSignal,
+    declined_reason: str = "",
+    warning: str = "",
+    price_now: float | None = None,
+    starts: str = "",
+) -> str:
     """One trade card as plain text (actionable or watchlist).
 
     ``declined_reason`` marks a signal that QUALIFIED but was not taken.
@@ -44,20 +88,24 @@ def format_signal(signal: TradeSignal, declined_reason: str = "", warning: str =
     ``warning`` is printed at the top of a short card. A short looks like
     any other trade in the chat, and copying one with borrowed money can
     lose more than the stop suggests, so the card says what it is first.
+
+    ``price_now`` and ``starts`` say what the coin costs at this moment and
+    when the paper trade will begin.
     """
+    levels = _levels(signal, price_now)
     if signal.side is Side.SHORT:
-        return _format_short(signal, declined_reason, warning)
+        return _format_short(signal, declined_reason, warning, levels, starts)
     if not signal.actionable:
         header = f"[WATCHLIST] {signal.symbol} — not actionable this regime"
     elif declined_reason:
         header = f"[NOT TAKEN] {signal.symbol} — LONG qualified but was declined"
     else:
         header = f"{signal.symbol} — LONG  (confidence {signal.confidence:.0%})"
+    waits = signal.actionable and not declined_reason
     lines = [
         header,
-        f"entry   {format_price(signal.entry_price)}",
-        f"stop    {format_price(signal.stop_price)}",
-        f"target  {format_price(signal.target_price)}  (R:R {signal.risk_reward:.1f})",
+        *(_start_line(starts) if waits else []),
+        *levels,
         f"size    ${signal.position_size_usd:,.0f} ({signal.position_fraction:.0%} of capital)",
         f"hold    ~{signal.expected_holding_bars} bars",
         "why:",
@@ -71,17 +119,17 @@ def format_signal(signal: TradeSignal, declined_reason: str = "", warning: str =
     return "\n".join(lines)
 
 
-def _format_short(signal: TradeSignal, declined_reason: str, warning: str) -> str:
+def _format_short(
+    signal: TradeSignal, declined_reason: str, warning: str, levels: list[str], starts: str
+) -> str:
     """A short card. Says in words which way each price is."""
     status = f"NOT OPENED: {declined_reason}" if declined_reason else ""
     lines = [
         f"PAPER TEST — SHORT {signal.symbol}",
         warning,
         "A short earns if the price falls and loses if it rises.",
-        f"entry   {format_price(signal.entry_price)}",
-        f"stop    {format_price(signal.stop_price)}  (above entry: the loss is taken here)",
-        f"target  {format_price(signal.target_price)}  (below entry: the profit is taken "
-        f"here, R:R {signal.risk_reward:.1f})",
+        *([] if declined_reason else _start_line(starts)),
+        *levels,
         f"size    ${signal.position_size_usd:,.0f} ({signal.position_fraction:.0%} of paper capital)",
         f"hold    ~{signal.expected_holding_bars} bars",
         "why:",
@@ -92,14 +140,40 @@ def _format_short(signal: TradeSignal, declined_reason: str, warning: str) -> st
     return "\n".join(line for line in lines if line)
 
 
-def format_position_event(trade, session) -> str:
-    """A closed paper position — always newsworthy, never suppressed."""
+def _trade_name(trade, session) -> tuple[str, Side]:
+    """How a paper trade is called in messages, and its direction."""
     from alpha_engine.database.models import Asset
 
     asset = session.get(Asset, trade.asset_id)
     symbol = asset.symbol if asset else "?"
     side = Side(trade.side or Side.LONG.value)
-    label = f"{symbol} short (paper test)" if side is Side.SHORT else symbol
+    return (f"{symbol} short (paper test)" if side is Side.SHORT else symbol), side
+
+
+def format_trade_started(trade, session, started: str) -> str:
+    """The real entry, stop and target, sent once the trade has them.
+
+    The card that announced it could only estimate these. Without this
+    message the owner never saw the numbers the result is judged by.
+    """
+    label, side = _trade_name(trade, session)
+    at_stop, at_target = ("above", "below") if side is Side.SHORT else ("below", "above")
+    return "\n".join(
+        [
+            f"STARTED {label} — paper trade",
+            f"entry   {format_price(trade.entry_price)}",
+            f"stop    {format_price(trade.stop_price)}  ({at_stop} entry: the loss is taken here)",
+            f"target  {format_price(trade.target_price)}  ({at_target} entry: the profit is "
+            f"taken here)",
+            f"size    ${trade.size_usd:,.0f}",
+            f"started {started}. These numbers are final.",
+        ]
+    )
+
+
+def format_position_event(trade, session) -> str:
+    """A closed paper position — always newsworthy, never suppressed."""
+    label, side = _trade_name(trade, session)
     pnl = trade.pnl_usd or 0.0
     risk = risk_per_unit(side, trade.entry_price, trade.stop_price) * (trade.quantity or 0.0)
     r_mult = pnl / risk if risk > 0 else 0.0
@@ -129,6 +203,7 @@ def format_cycle_summary(
     open_marks: list[tuple[str, float]] | None = None,
     no_buys: str = "",
     shorts: ShortBook | None = None,
+    display: DisplayParams | None = None,
 ) -> str:
     """Header message summarizing one full cycle.
 
@@ -186,7 +261,7 @@ def format_cycle_summary(
     return "\n".join(
         [
             "Alpha Engine cycle complete",
-            heartbeat_line(),
+            heartbeat_line(display=display),
             f"regime: {regime.description}{why_txt}",
             f"scored: {n_scored} assets | signals: {n_signals}{watch} | "
             f"paper opened: {n_opened} | closed: {n_closed}",
@@ -225,7 +300,7 @@ def format_short_book(book: ShortBook) -> str:
         parts.append(f"open ones now ${s.get('unrealized_pnl_usd', 0):,.2f}")
     text = "shorts (paper test only): " + ", ".join(parts)
     if book.opened or book.closed:
-        text += f"\nthis time: {book.opened} opened, {book.closed} closed"
+        text += f"\nthis time: {book.opened} new, {book.closed} closed"
     if book.idle_reason:
         text += f"\nNOT SHORTING: {book.idle_reason}"
     if book.marks:
