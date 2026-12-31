@@ -155,9 +155,11 @@ distance.
 
 **What is not known.**
 
-- Binance could not be reached from where this was built. The reader follows
-  Binance's documentation and has not yet met the real service. `alpha binance`
-  is the check, to be run on the live machine.
+- Binance could not be reached from where this was built, so the reader follows
+  its documentation. The first real reading was on the live machine, on 31
+  December 2026 at 19:29 India time: 541 spot coins and 517 futures contracts,
+  with smallest orders of $50.95 for BTC and $21.33 for ETH. `alpha binance`
+  repeats the check.
 - The paper record assumes that a short pays 0.03% a day in funding. The real
   rate is now shown on the card but not charged to the record. When it is much
   higher, the record is too kind.
