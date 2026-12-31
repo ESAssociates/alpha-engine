@@ -81,7 +81,12 @@ def test_every_word_in_the_help_text_does_something() -> None:
     assert offered <= handled
     passed_on = re.search(r"^([a-z |]+)\) as_model \"\$word\"", script, re.M).group(1).split(" | ")
     assert {"trades", "journal", "binance"} == set(passed_on)
-    assert set(passed_on) <= {command.name for command in app.registered_commands}
+    called = {
+        name for path in SCRIPTS
+        for name in re.findall(r"(?:as_model|^\s*alpha) ([a-z][a-z-]+)", path.read_text("utf-8"), re.M)
+    }
+    assert {"send-signals", "run-cycle", "backup"} <= called
+    assert called | set(passed_on) <= {command.name for command in app.registered_commands}
 
 
 def test_missed_runs_are_caught_up_after_a_restart() -> None:

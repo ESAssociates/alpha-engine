@@ -8,6 +8,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 usage() {
     cat <<'EOF'
+sudo alpha-engine signals     send me what can be traded right now
 sudo alpha-engine status      is it running, when did it last run, what is next
 sudo alpha-engine trades      every trade, with the profit re-checked
 sudo alpha-engine journal     every signal, taken or declined, and why
@@ -22,6 +23,10 @@ sudo alpha-engine uninstall   remove it, but keep your trades
 EOF
 }
 
+scan_is_running() {
+    [ "$(systemctl show -P ActiveState alpha-scan.service)" = activating ]
+}
+
 show_status() {
     local result finished
     if systemctl is-enabled -q alpha-scan.timer 2>/dev/null && systemctl is-active -q alpha-scan.timer; then
@@ -29,7 +34,7 @@ show_status() {
     else
         say "Alpha Engine is OFF (switch it on with: sudo alpha-engine on)"
     fi
-    if systemctl is-active -q alpha-scan.service || [ "$(systemctl show -P ActiveState alpha-scan.service)" = activating ]; then
+    if scan_is_running; then
         note "A scan is running right now."
     fi
     result=$(systemctl show -P Result alpha-scan.service)
@@ -55,6 +60,14 @@ word=${1:-help}
 [ $# -eq 0 ] || shift
 case "$word" in
 status) show_status ;;
+signals)
+    # Two at once would need more memory than this small machine can spare.
+    if scan_is_running; then
+        note "A scan is running right now. Its messages reach Telegram in a few minutes."
+    else
+        as_model send-signals "$@"
+    fi
+    ;;
 trades | journal | binance) as_model "$word" "$@" ;;
 run)
     note "Scanning. This takes about 6 minutes; the result comes to Telegram."

@@ -21,27 +21,22 @@ def format_recommendation(
     signal: TradeSignal,
     offer: BinanceOffer,
     *,
-    entry: float | None,
     when: str,
     hold: str,
-    source: str,
+    record: str,
     warning: str = "",
-    began: str = "",
 ) -> str:
     """A recommended trade, as it would be made on Binance.
 
     Args:
         signal: The trade, at the live price of the scanned exchange.
         offer: The same trade at Binance's prices.
-        entry: The recorded entry of the paper trade, if it was opened.
         when: When the prices were read.
         hold: How long the trade is expected to last.
-        source: The scanned exchange, whose prices the record follows.
+        record: What the paper record does with it, with its own numbers.
         warning: Printed first, so nobody has to scroll to find it.
-        began: When the paper trade began, if that was not just now.
     """
     is_short = signal.side is Side.SHORT
-    moved = 0.0 if entry is None else entry - signal.entry_price
     both = offer.spot.trade is not None and offer.futures.trade is not None
     sections = [
         [
@@ -58,15 +53,7 @@ def format_recommendation(
             "why:",
             *reason_lines(signal),
         ],
-        [
-            f"My own record follows {source}'s prices: "
-            f"entry {format_price(signal.entry_price + moved)}, "
-            f"stop {format_price(signal.stop_price + moved)}, "
-            f"target {format_price(signal.target_price + moved)}, "
-            f"size ${signal.position_size_usd:,.0f} of paper money."
-            + (f" It began at {began}." if began else ""),
-            NOT_ADVICE,
-        ],
+        [record, NOT_ADVICE],
     ]
     return "\n\n".join("\n".join(line for line in part if line) for part in sections)
 
@@ -131,6 +118,6 @@ def _levels(trade: Trade, show: Callable[[float], str], when: str) -> list[str]:
 
 def _unread(answer: Answer) -> str:
     return (
-        f"I could not read the price on Binance: {answer.unread}. The numbers are in my "
-        f"record below. Check them against the price in your app."
+        f"I could not read the price on Binance: {answer.unread}. The last lines of this "
+        f"message have the numbers from another exchange. Check them against your app."
     )

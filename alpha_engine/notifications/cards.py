@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from alpha_engine.config import Parameters
-from alpha_engine.core.display import format_time
+from alpha_engine.core.display import format_price, format_time
 from alpha_engine.core.side import Side, gross_pnl, risk_per_unit
 from alpha_engine.database.models import PaperTrade
 from alpha_engine.market_data.quality import TIMEFRAME_DELTAS
@@ -55,7 +55,10 @@ class CardWriter:
         """
         recommended = signal.actionable and not declined_reason
         if recommended and self._market is not None:
-            return self._recommendation(self._market, signal, entry)
+            return self._recommendation(
+                self._market, signal,
+                f"My own record follows {self._source}'s prices: {_numbers(signal, entry)}.",
+            )
         begins = next_start(signal.created_at, self._params.scoring.timeframe)
         return format_signal(
             signal,
@@ -80,20 +83,41 @@ class CardWriter:
             if offered is not None:
                 return self._recommendation(
                     self._market, offered.model_copy(update={"chosen_at_close": None}),
-                    trade.entry_price, began=self._time(began),
+                    f"My own record follows {self._source}'s prices: "
+                    f"{_numbers(offered, trade.entry_price)}. It began at {self._time(began)}.",
                 )
         return format_trade_started(trade, session, self._time(began))
 
+    def for_now(self, signal: TradeSignal, trade: PaperTrade, began: datetime) -> str:
+        """A trade that somebody asked for between two scans.
+
+        Args:
+            signal: The trade as it would be started now.
+            trade: The paper trade on the same coin, running or waiting.
+            began: When that one began, or will begin.
+        """
+        if trade.status == "open":
+            record = (
+                f"My own record has been in this trade since {self._time(began)}, "
+                f"from {format_price(trade.entry_price)}."
+            )
+        else:
+            record = f"My own record starts this trade at {self._time(began)}."
+        if self._market is None:
+            return f"{self.for_signal(signal)}\n{record}"
+        return self._recommendation(
+            self._market, signal,
+            f"At {self._source}'s price the same trade is: {_numbers(signal)}. {record}",
+        )
+
     # ------------------------------------------------------------------
-    def _recommendation(
-        self, market: BinanceMarket, signal: TradeSignal, entry: float | None, began: str = ""
-    ) -> str:
+    def _recommendation(self, market: BinanceMarket, signal: TradeSignal, record: str) -> str:
         bar = TIMEFRAME_DELTAS[self._params.scoring.timeframe]
         days = signal.expected_holding_bars * bar / timedelta(days=1)
         return format_recommendation(
             signal, binance_offer(market, signal, self._params),
-            entry=entry, when=self._time(signal.created_at), hold=f"about {days:.0f} days",
-            source=self._source, warning=self._warning(signal.side), began=began,
+            when=self._time(signal.created_at), hold=f"about {days:.0f} days",
+            record=record, warning=self._warning(signal.side),
         )
 
     def _as_signal(self, trade: PaperTrade, symbol: str) -> TradeSignal:
@@ -119,3 +143,18 @@ class CardWriter:
 
     def _time(self, moment: datetime) -> str:
         return format_time(moment, self._params.display)
+
+
+def _numbers(signal: TradeSignal, entry: float | None = None) -> str:
+    """The trade at the scanned exchange's price.
+
+    ``entry`` is what the ledger recorded, after a small trading cost. The stop
+    and target move with it, so the card and the record agree to the last digit.
+    """
+    moved = 0.0 if entry is None else entry - signal.entry_price
+    return (
+        f"entry {format_price(signal.entry_price + moved)}, "
+        f"stop {format_price(signal.stop_price + moved)}, "
+        f"target {format_price(signal.target_price + moved)}, "
+        f"size ${signal.position_size_usd:,.0f} of paper money"
+    )

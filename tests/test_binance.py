@@ -19,13 +19,12 @@ import numpy as np
 import pytest
 from sqlalchemy import select
 
-from alpha_engine.config.settings import BinanceParams, load_parameters
+from alpha_engine.config.settings import BinanceParams, DisplayParams, load_parameters
 from alpha_engine.core.display import format_price
 from alpha_engine.core.side import Side
 from alpha_engine.database.models import Asset, PaperTrade
 from alpha_engine.market_data.binance import BinanceReader
 from alpha_engine.market_data.schemas import BinanceMarket, FuturesContract, Listing
-from alpha_engine.notifications.binance_card import format_recommendation
 from alpha_engine.notifications.cards import CardWriter
 from alpha_engine.pipeline import Pipeline
 from alpha_engine.scoring.engine import ScoringEngine
@@ -423,12 +422,13 @@ def test_a_far_stop_allows_no_leverage_at_all() -> None:
 
 
 def card(signal, price: float, market: BinanceMarket, params, entry: float | None = None) -> str:
-    live, _ = at_live_price(signal, price)
-    return format_recommendation(
-        live, binance_offer(market, live, params), entry=entry,
-        when="31 Dec, 5:49 PM India time", hold="about 20 days", source="Kraken",
-        warning="Paper test only.",
-    )
+    """The card of one evening, read on a phone in India."""
+    p = params.model_copy(deep=True)
+    p.display = DisplayParams(timezone="Asia/Kolkata", label="India time")
+    p.signals.warning = p.shorts.warning = "Paper test only."
+    evening = datetime(2026, 12, 31, 12, 19, tzinfo=timezone.utc)
+    live, _ = at_live_price(signal.model_copy(update={"created_at": evening}), price)
+    return CardWriter(p, source="Kraken", market=market).for_signal(live, entry)
 
 
 def test_a_short_card_reads_like_this(params) -> None:
@@ -489,9 +489,10 @@ def test_an_unreadable_market_never_leaves_old_numbers_standing(params) -> None:
     text = card(zro_short(), 0.602, unread, params)
     half = text.split("BINANCE FUTURES: ZRO, short (sell first)\n")[1].split("\n\n")[0]
     assert half == (
-        "I could not read the price on Binance: it had an error. The numbers are in my "
-        "record below. Check them against the price in your app."
+        "I could not read the price on Binance: it had an error. The last lines of this "
+        "message have the numbers from another exchange. Check them against your app."
     )
+    assert "follows Kraken's prices: entry 0.6020, stop 0.7100, target 0.3860" in text
     buy = card(sample_signal(), 51_000.0, unread, params)
     assert "SPOT: buy BTC\nI could not read the price on Binance: it did not answer." in buy
     assert "not both" not in buy

@@ -21,6 +21,7 @@ Running it again is safe. Settings, trades and prices are kept.
 
 | Type this on the machine | What it does |
 |---|---|
+| `sudo alpha-engine signals` | Send what can be traded right now to Telegram. Takes seconds, records nothing |
 | `sudo alpha-engine status` | Is it on, when did it last run, what is next |
 | `sudo alpha-engine trades` | Every trade, with the profit re-checked |
 | `sudo alpha-engine journal` | Every signal, taken or declined, and why |

@@ -10,18 +10,23 @@ trades are still recorded and the message says that its prices are missing.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from alpha_engine.config import Parameters, get_parameters, get_settings
 from alpha_engine.core.logging import get_logger
 from alpha_engine.core.side import Side
+from alpha_engine.database.models import SignalLog
 from alpha_engine.market_data.binance import BinanceReader
 from alpha_engine.market_data.ingestion import IngestionService
 from alpha_engine.market_data.schemas import BinanceMarket, Candle
 from alpha_engine.notifications.cards import CardWriter
+from alpha_engine.notifications.on_demand import SignalsNow, format_signals_now
 from alpha_engine.notifications.policy import (
     record_watchlist_sent,
     should_send_watchlist,
@@ -34,6 +39,7 @@ from alpha_engine.notifications.telegram import (
     format_position_event,
 )
 from alpha_engine.scoring.engine import ScoringEngine
+from alpha_engine.scoring.schemas import ScanResult
 from alpha_engine.signals.generator import SignalGenerator
 from alpha_engine.signals.paper import PaperTrader
 from alpha_engine.signals.rules import at_live_price
@@ -57,6 +63,24 @@ class CycleSummary(BaseModel):
     n_shorts_closed: int = 0
     ledger: dict[str, float] = Field(default_factory=dict)
     notified: bool = False
+
+
+@dataclass(frozen=True)
+class _Findings:
+    """What one look at the market found, before anything is recorded."""
+
+    scan: ScanResult
+    generator: SignalGenerator
+    market: BinanceMarket
+    today: dict[str, Candle]
+    signals: list[TradeSignal]
+    watchlist: list[TradeSignal]
+    offered: list[TradeSignal]
+    """The signals at the price now."""
+    refused: list[tuple[TradeSignal, str]]
+    """Those that cannot be offered at the price now, and why."""
+    cannot_short: Callable[[str], str]
+    """Why Binance cannot short a coin, or "" (also when unknown)."""
 
 
 class Pipeline:
@@ -87,40 +111,17 @@ class Pipeline:
             run = self._ingestion.run(session)
             ingested = run.status == "success"
 
-        generator = SignalGenerator(self._params)
-        scan = ScoringEngine(self._params).scan(session)
-        market = BinanceMarket()
-        if ingested and self._binance is not None:
-            market = self._binance.read()
-
-        def cannot_short(symbol: str) -> str:
-            """Why Binance cannot short this coin, or "" (also when unknown)."""
-            price = self._price(self._ingestion.today, symbol) if ingested else None
-            return short_problem(market, symbol, price, self._params)
-
-        signals: list[TradeSignal] = generator.generate(session, scan, cannot_short)
-        buys = [s for s in signals if s.side is Side.LONG]
-        shorts = [s for s in signals if s.side is Side.SHORT]
-        # The watchlist is about buys that almost qualified, so an open short
-        # must not hide it.
-        watchlist: list[TradeSignal] = generator.watchlist(
-            session, scan, n_signals=len(buys)
-        )
-
-        # Coins are chosen from finished days, but offered at the price now.
-        # An offline run has no live prices, and its trades wait for the next
-        # daily open instead.
-        today: dict[str, Candle] = {}
-        if ingested:
-            today = self._ingestion.refresh_today(
-                session, {s.symbol for s in [*signals, *watchlist]}
-            )
-        offered, refused = self._at_live_prices(signals, today)
+        found = self._look(session, live=ingested)
+        scan, generator, market = found.scan, found.generator, found.market
+        today, offered, cannot_short = found.today, found.offered, found.cannot_short
+        watchlist = found.watchlist
+        buys = [s for s in found.signals if s.side is Side.LONG]
+        shorts = [s for s in found.signals if s.side is Side.SHORT]
 
         trader = PaperTrader(self._params, today=today)
         closed = trader.update(session)          # fill pending, manage open
         opened = trader.open_from_signals(session, offered)
-        for signal, problem in refused:
+        for signal, problem in found.refused:
             trader.decline(session, signal, problem)
         session.commit()
         ledger = trader.ledger_stats(session, Side.LONG)
@@ -153,10 +154,7 @@ class Pipeline:
         if watchlist:
             log.info("watchlist %s: %s", "notified" if watch_included else "suppressed", why)
 
-        cards = CardWriter(
-            self._params, source=get_settings().exchange_id.capitalize(),
-            market=None if self._binance is None else market,
-        )
+        cards = self._cards(market)
         news = None if self._binance is None else BinanceNews(
             longs=[
                 s.symbol for s in offered
@@ -232,6 +230,118 @@ class Pipeline:
         )
         log.info("cycle done: %s", summary.model_dump())
         return summary
+
+    # ------------------------------------------------------------------
+    def signals_now(self, session: Session) -> list[str]:
+        """What could be traded at this moment: a summary, then one card each.
+
+        For somebody who asks between two scans. Nothing is recorded, and
+        nothing is shown that the paper record itself would not trade: a coin
+        must qualify now, and the record must be in that trade or about to
+        start it. One that was left out is named, with the reason.
+        """
+        found = self._look(session, live=True, quick=True)
+        trader = PaperTrader(self._params, today=found.today)
+        record = {
+            (symbol, trade.side): trade
+            for trade, symbol in trader.with_symbols(session, trader.live_positions(session))
+        }
+        shown = [s for s in found.offered if (s.symbol, s.side.value) in record]
+        left_out = [
+            (s.symbol, self._why_left_out(session, s)) for s in found.offered if s not in shown
+        ]
+        left_out += [(s.symbol, why) for s, why in found.refused]
+        left_out += found.generator.last_passed_over
+        named = {s.symbol for s in shown} | {symbol for symbol, _ in left_out}
+
+        why_none = {
+            Side.LONG: found.generator.why_no_buys(found.scan),
+            Side.SHORT: (
+                found.generator.why_no_shorts(session, found.scan, found.cannot_short)
+                if self._params.shorts.enabled else "shorts are switched off."
+            ),
+        }
+        # Those sentences are about coins that do not qualify.
+        why_none |= {s.side: "every coin that qualifies was left out." for s in found.signals}
+
+        cards = self._cards(found.market)
+        news = SignalsNow(
+            buys=[s.symbol for s in shown if s.side is Side.LONG],
+            shorts=[s.symbol for s in shown if s.side is Side.SHORT],
+            no_buys=why_none[Side.LONG],
+            no_shorts=why_none[Side.SHORT],
+            left_out=left_out,
+            running=sorted(symbol for symbol, _ in record if symbol not in named),
+            spot_problem=found.market.spot_problem,
+            futures_problem=found.market.futures_problem,
+        )
+        return [
+            format_signals_now(news, self._params.display)
+            + self._price_warning(True, found.scan.regime.as_of),
+            *(
+                cards.for_now(s, trade, trader.began(trade))
+                for s in shown
+                for trade in [record[s.symbol, s.side.value]]
+            ),
+        ]
+
+    @staticmethod
+    def _why_left_out(session: Session, signal: TradeSignal) -> str:
+        """The reason in the journal, for a coin that qualifies but is not traded."""
+        newest = session.scalars(
+            select(SignalLog)
+            .where(SignalLog.symbol == signal.symbol, SignalLog.side == signal.side.value)
+            .order_by(SignalLog.ts.desc())
+            .limit(1)
+        ).first()
+        if newest is None or newest.taken:
+            return "new, my next scan decides"
+        return newest.decline_reason
+
+    # ------------------------------------------------------------------
+    def _look(self, session: Session, live: bool, quick: bool = False) -> _Findings:
+        """Score the stored days and offer what qualifies at the price now.
+
+        Args:
+            session: Open DB session.
+            live: False when there are no live prices to ask for. The trades
+                then wait for the next daily open instead.
+            quick: Leave out what only a scheduled scan needs: storing the
+                scores for later study, and the watchlist.
+        """
+        generator = SignalGenerator(self._params)
+        scan = ScoringEngine(self._params).scan(session, persist=not quick)
+        market = BinanceMarket()
+        if live and self._binance is not None:
+            market = self._binance.read()
+
+        def cannot_short(symbol: str) -> str:
+            price = self._price(self._ingestion.today, symbol) if live else None
+            return short_problem(market, symbol, price, self._params)
+
+        signals = generator.generate(session, scan, cannot_short)
+        # The watchlist is about buys that almost qualified, so an open short
+        # must not hide it.
+        watchlist = [] if quick else generator.watchlist(
+            session, scan, n_signals=sum(s.side is Side.LONG for s in signals)
+        )
+        # Coins are chosen from finished days, but offered at the price now.
+        today: dict[str, Candle] = {}
+        if live:
+            today = self._ingestion.refresh_today(
+                session, {s.symbol for s in [*signals, *watchlist]}
+            )
+        offered, refused = self._at_live_prices(signals, today)
+        return _Findings(
+            scan=scan, generator=generator, market=market, today=today, signals=signals,
+            watchlist=watchlist, offered=offered, refused=refused, cannot_short=cannot_short,
+        )
+
+    def _cards(self, market: BinanceMarket) -> CardWriter:
+        return CardWriter(
+            self._params, source=get_settings().exchange_id.capitalize(),
+            market=None if self._binance is None else market,
+        )
 
     # ------------------------------------------------------------------
     def _at_live_prices(

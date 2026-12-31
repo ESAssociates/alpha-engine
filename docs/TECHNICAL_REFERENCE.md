@@ -135,6 +135,7 @@ alpha-engine/
 │   │   ├── telegram.py    (174)   Message formatting and delivery
 │   │   ├── cards.py       (145)   Chooses the right card for a signal or trade
 │   │   ├── binance_card.py (140)  One recommendation, for spot and for futures
+│   │   ├── on_demand.py    (70)   Summary for somebody who asks between two scans
 │   │   ├── email.py        (78)   SMTP delivery
 │   │   └── policy.py       (87)   When to speak, when to stay quiet
 │   ├── research/
@@ -1149,6 +1150,15 @@ everything is already committed to the database. Ingestion failure still
 allows scanning yesterday's data. If Binance cannot be read, trades are recorded
 as usual and the message says which prices are missing and why.
 
+**Asking between two scans.** `Pipeline.signals_now(session)`, reached with
+`alpha send-signals`, finds signals with the same code (`_look`) and records
+nothing. It shows a coin only if it qualifies now *and* the paper record is in
+that trade or about to start it, so the answer can never recommend something the
+record refused. Stop and target are worked out afresh from the price now, which
+is what the tested rule does for somebody without a position. Coins that were
+left out are named with the reason from the journal, and trades that would no
+longer be started are named as running.
+
 `CycleSummary` records `ingested`, `regime`, `n_scored`, `n_signals`,
 `n_watchlist`, `n_paper_opened`, `n_paper_closed`, `ledger`, `notified`.
 
@@ -1170,6 +1180,7 @@ as usual and the message says which prices are missing and why.
 | `alpha paper-update` | Advance the ledger against new bars |
 | `alpha performance` | Ledger performance including week-by-week |
 | `alpha run-cycle [--skip-ingest]` | The full automated cycle |
+| `alpha send-signals [--no-telegram]` | Send what can be traded right now. Records nothing |
 | `alpha binance` | Check that Binance can be read from this computer. Exit code 1 if not |
 | `alpha report [--out] [--top] [--email]` | Write (and optionally email) the HTML report |
 | `alpha validate [--horizons] [--walk-forward]` | Test whether the composite predicts returns |
@@ -1234,6 +1245,7 @@ expected values.
 | `test_side.py` / `test_shorts.py` / `test_short_study.py` | 50+ | Short arithmetic, separate books, and a study that finds an edge only when there is one |
 
 | `test_live_price.py` | 30+ | A trade's first day, and the ledger against the backtester on 300 random markets |
+| `test_on_demand.py` | 15+ | The same answer as a scan, without leaving a trace |
 | `test_binance.py` | 80+ | Reading, failing, wrong coins, funding signs, leverage, and cards word for word |
 
 Notable property tests: factor lookahead invariance; watchlist entries can

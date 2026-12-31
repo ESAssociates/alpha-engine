@@ -23,6 +23,7 @@ from alpha_engine.database.models import IngestionRun
 
 if TYPE_CHECKING:
     from alpha_engine.database.models import PaperTrade
+    from alpha_engine.pipeline import Pipeline
     from alpha_engine.reporting.performance import LedgerPerformance
 
 app = typer.Typer(help="Alpha Engine — crypto research platform CLI", no_args_is_help=True)
@@ -230,23 +231,12 @@ def cmd_run_cycle(
     skip_ingest: bool = typer.Option(False, "--skip-ingest", help="Scan stored data only"),
 ) -> None:
     """Run the FULL automated cycle: ingest, scan, signals, paper, notify."""
-    from alpha_engine.config import get_parameters
     from alpha_engine.pipeline import Pipeline
 
-    ingestion = binance = None
-    if not skip_ingest:
-        from alpha_engine.market_data.binance import BinanceReader
-        from alpha_engine.market_data.ccxt_provider import CCXTProvider
-        from alpha_engine.market_data.coingecko_provider import CoinGeckoProvider
-        from alpha_engine.market_data.ingestion import IngestionService
-
-        ingestion = IngestionService(CCXTProvider(), CoinGeckoProvider())
-        if get_parameters().binance.enabled:
-            binance = BinanceReader()
-
+    pipeline = Pipeline() if skip_ingest else _live_pipeline()
     init_db()
     with get_session_factory()() as session:
-        summary = Pipeline(ingestion=ingestion, binance=binance).run(session)
+        summary = pipeline.run(session)
     typer.echo(
         f"cycle: regime={summary.regime} scored={summary.n_scored} "
         f"signals={summary.n_signals} opened={summary.n_paper_opened} "
@@ -255,9 +245,48 @@ def cmd_run_cycle(
     )
     # The cycle still ran on stored prices, but whatever schedules it must
     # be able to tell that from a healthy run.
-    if ingestion is not None and not summary.ingested:
+    if not skip_ingest and not summary.ingested:
         typer.echo("cycle: price download FAILED, stored prices were used", err=True)
         raise typer.Exit(code=2)
+
+
+def _live_pipeline() -> Pipeline:
+    """The model with every connection it needs for live prices."""
+    from alpha_engine.config import get_parameters
+    from alpha_engine.market_data.binance import BinanceReader
+    from alpha_engine.market_data.ccxt_provider import CCXTProvider
+    from alpha_engine.market_data.coingecko_provider import CoinGeckoProvider
+    from alpha_engine.market_data.ingestion import IngestionService
+    from alpha_engine.pipeline import Pipeline
+
+    return Pipeline(
+        ingestion=IngestionService(CCXTProvider(), CoinGeckoProvider()),
+        binance=BinanceReader() if get_parameters().binance.enabled else None,
+    )
+
+
+@app.command("send-signals")
+def cmd_send_signals(
+    telegram: bool = typer.Option(
+        True, "--telegram/--no-telegram", help="Send them, or only print them here"
+    ),
+) -> None:
+    """Send what can be traded right now, at Binance's price. Records nothing.
+
+    Takes seconds instead of minutes, because it only asks for the prices of
+    the coins it is about to show. Exit code 1 when a message did not arrive.
+    """
+    from alpha_engine.notifications.telegram import TelegramNotifier
+
+    init_db()
+    with get_session_factory()() as session:
+        messages = _live_pipeline().signals_now(session)
+    typer.echo("\n\n----------\n\n".join(messages))
+    if telegram:
+        sent = TelegramNotifier().send_many(messages)
+        typer.echo(f"\n{sent} of {len(messages)} messages sent to Telegram")
+        if sent < len(messages):
+            raise typer.Exit(code=1)
 
 
 @app.command("report")

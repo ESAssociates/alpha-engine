@@ -448,8 +448,8 @@ class PaperTrader:
         timeframe = self._params.scoring.timeframe
         return next_start(moment, timeframe) - TIMEFRAME_DELTAS[timeframe]
 
-    def _began(self, trade: PaperTrade) -> datetime:
-        """When a trade began, whichever way it began."""
+    def began(self, trade: PaperTrade) -> datetime:
+        """When a trade began, or will begin if it is still waiting."""
         if trade.started_at is not None:
             return _aware(trade.started_at)
         return next_start(_aware(trade.opened_at), self._params.scoring.timeframe)
@@ -496,7 +496,7 @@ class PaperTrader:
         trade.status = "closed"
         # A bar carries the time it OPENED, which on a trade's first day is
         # before the trade began.
-        trade.closed_at = max(_aware(ts), self._began(trade))
+        trade.closed_at = max(_aware(ts), self.began(trade))
         trade.exit_price = fill
         trade.exit_reason = reason
         trade.bars_held = bars_held
@@ -507,7 +507,7 @@ class PaperTrader:
         """Cost of holding a short up to ``until``; zero for a buy."""
         return funding_cost(
             Side(trade.side), trade.quantity * trade.entry_price,
-            self._began(trade), _aware(until), self._funding,
+            self.began(trade), _aware(until), self._funding,
         )
 
     # ------------------------------------------------------------------
@@ -618,10 +618,10 @@ class PaperTrader:
             today = self._today.get(asset.symbol)
             if today is not None and today.ts > marked_at:
                 mark, marked_at = today.close, today.ts
-            elif marked_at < self._bar_start(self._began(trade)):
+            elif marked_at < self._bar_start(self.began(trade)):
                 # Every stored price is older than the trade. Using one would
                 # invent a profit or a loss from before it existed.
-                mark, marked_at = trade.entry_price, self._began(trade)
+                mark, marked_at = trade.entry_price, self.began(trade)
             # The exit fee is charged against the mark: a position closed
             # here would pay it, so excluding it flatters every holding. A
             # short would also owe the funding it has run up so far.
