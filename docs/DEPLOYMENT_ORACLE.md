@@ -26,7 +26,7 @@ Running it again is safe. Settings, trades and prices are kept.
 | `sudo alpha-engine journal` | Every signal, taken or declined, and why |
 | `sudo alpha-engine run` | Run a scan now |
 | `sudo alpha-engine logs` | The last messages it printed |
-| `sudo alpha-engine update` | Get the newest version, only if its tests passed |
+| `sudo alpha-engine update` | Get the newest version, only if its tests passed. Waits up to 10 minutes for them |
 | `sudo alpha-engine secrets` | Change Telegram, or add the silence alarm |
 | `sudo alpha-engine off` / `on` | Pause it, or start it again |
 | `sudo alpha-engine uninstall` | Remove it, but keep your trades |

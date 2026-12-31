@@ -12,18 +12,42 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 CHECKS_API=${ALPHA_CHECKS_API:-https://api.github.com/repos/ESAssociates/alpha-engine/commits}
 
-# Did GitHub run the full test suite on this exact version, and did it pass?
-tests_passed() {
-    curl -fsS -m 20 "$CHECKS_API/$1/check-runs" | "$VENV/bin/python" -c '
+# What GitHub says about the full test suite on this exact version.
+test_state() {
+    curl -fsS -m 20 "$CHECKS_API/$1/check-runs" 2>/dev/null | "$VENV/bin/python" -c '
 import json, sys
 runs = [r for r in json.load(sys.stdin)["check_runs"] if r["name"] == "test"]
-if not runs:
-    sys.exit("GitHub has not tested this version yet. Try again in 5 minutes.")
-if any(r["status"] != "completed" for r in runs):
-    sys.exit("GitHub is still testing this version. Try again in 5 minutes.")
-if any(r["conclusion"] != "success" for r in runs):
-    sys.exit("The tests FAILED on this version, so it will not be installed.")
-'
+if not runs or any(r["status"] != "completed" for r in runs):
+    print("running")
+elif all(r["conclusion"] == "success" for r in runs):
+    print("passed")
+else:
+    print("failed")
+' 2>/dev/null || echo unknown
+}
+
+# Testing starts when a version is uploaded and takes about two minutes, so
+# someone who uploads and updates straight away only has to wait here. GitHub
+# answers 60 questions an hour, which is why this does not ask more often.
+wait_for_tests() {
+    local try
+    for ((try = 0; try < ${ALPHA_WAIT_TRIES:-30}; try++)); do
+        case "$(test_state "$1")" in
+        passed)
+            [ "$try" = 0 ] || printf '\n'
+            return 0
+            ;;
+        failed) stop "the tests FAILED on this version, so it was not installed. Please tell Claude." ;;
+        esac
+        if [ "$try" = 0 ]; then
+            note "GitHub is still testing this version. I will wait for it, usually 2 to 3 minutes."
+            printf '  '
+        fi
+        printf '.'
+        sleep "${ALPHA_WAIT_SECONDS:-20}"
+    done
+    printf '\n'
+    stop "GitHub has not finished testing yet, so nothing was changed. Run this again later."
 }
 
 install_version() {
@@ -51,7 +75,7 @@ main() {
     fi
     say "New in this version:"
     git -C "$APP" log --format='  - %s' "$old..$new"
-    tests_passed "$new" || stop "still running the version you had; nothing changed."
+    wait_for_tests "$new"
 
     say "Installing"
     as_model backup --dir "$DATA/backups"

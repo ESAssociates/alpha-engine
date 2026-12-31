@@ -8,6 +8,7 @@ not exist, or a second scheduler waking up next to the first.
 from __future__ import annotations
 
 import configparser
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -80,3 +81,82 @@ def test_github_does_not_run_a_second_copy() -> None:
         text = workflow.read_text(encoding="utf-8")
         assert "schedule:" not in text, workflow.name
         assert "run-cycle" not in text, workflow.name
+
+
+# ---------------------------------------------------------------- waiting for the tests
+
+
+def _wait_for_tests(tmp_path: Path, answers: list[str]) -> tuple[subprocess.CompletedProcess, int]:
+    """Run the real waiting loop against a pretend GitHub. Returns (result, questions asked).
+
+    Each answer is what GitHub replies to one question. The last one repeats.
+    """
+    replies = {
+        "none": '{"check_runs": []}',
+        "running": '{"check_runs": [{"name": "test", "status": "in_progress", "conclusion": null}]}',
+        "passed": '{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}',
+        "failed": '{"check_runs": [{"name": "test", "status": "completed", "conclusion": "failure"}]}',
+        "other": '{"check_runs": [{"name": "lint", "status": "completed", "conclusion": "success"}]}',
+    }
+    for i, answer in enumerate(answers):
+        if answer in replies:                       # anything else: GitHub does not answer
+            (tmp_path / f"reply{i}").write_text(replies[answer], encoding="utf-8")
+    fake_curl = tmp_path / "curl"
+    fake_curl.write_text(
+        f"""#!/bin/bash
+n=$(cat "{tmp_path}/asked" 2>/dev/null || echo 0); echo $((n + 1)) > "{tmp_path}/asked"
+last={len(answers) - 1}; [ "$n" -le "$last" ] || n=$last
+[ -f "{tmp_path}/reply$n" ] || exit 22
+cat "{tmp_path}/reply$n"
+""",
+        encoding="utf-8",
+    )
+    fake_curl.chmod(0o755)
+    script = (ORACLE / "update.sh").read_text(encoding="utf-8")
+    functions = script[script.index("test_state() {"): script.index("install_version() {")]
+    program = f"""set -Eeuo pipefail
+. "{ORACLE}/common.sh"
+CHECKS_API=https://example.invalid
+VENV={tmp_path}/venv; mkdir -p "$VENV/bin"; ln -sf "$(command -v python3)" "$VENV/bin/python"
+{functions}
+wait_for_tests abc123
+echo INSTALLING
+"""
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "ALPHA_WAIT_SECONDS": "0",
+           "ALPHA_WAIT_TRIES": "5"}
+    result = subprocess.run(["bash", "-c", program], env=env, capture_output=True, text=True)
+    return result, int((tmp_path / "asked").read_text())
+
+
+def test_an_update_waits_until_the_tests_have_passed(tmp_path) -> None:
+    """The owner had to come back and repeat the command, twice in one day."""
+    result, asked = _wait_for_tests(tmp_path, ["none", "running", "running", "passed"])
+    assert result.returncode == 0, result.stderr
+    assert asked == 4
+    assert result.stdout.count("I will wait for it") == 1
+    assert result.stdout.rstrip().endswith("INSTALLING")
+
+
+def test_a_tested_version_installs_without_a_word_about_waiting(tmp_path) -> None:
+    result, asked = _wait_for_tests(tmp_path, ["passed"])
+    assert (result.returncode, asked) == (0, 1)
+    assert "wait" not in result.stdout
+
+
+@pytest.mark.parametrize(("answers", "asked", "message"), [
+    (["running", "failed"], 2, "tests FAILED"),          # stops at once, no more waiting
+    (["running"], 5, "has not finished testing"),
+    (["other"], 5, "has not finished testing"),          # some other check is not the tests
+    (["no answer"], 5, "has not finished testing"),      # silence is never taken for a pass
+])
+def test_nothing_is_installed_without_a_pass(tmp_path, answers, asked, message) -> None:
+    result, questions = _wait_for_tests(tmp_path, answers)
+    assert result.returncode != 0
+    assert "INSTALLING" not in result.stdout
+    assert message in result.stderr
+    assert questions == asked
+
+
+def test_a_short_silence_does_not_end_the_wait(tmp_path) -> None:
+    result, _ = _wait_for_tests(tmp_path, ["no answer", "running", "passed"])
+    assert result.returncode == 0
