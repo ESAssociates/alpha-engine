@@ -24,7 +24,8 @@ confirm what is right.
 | H-6 | Invalid fills counted as losses | **Resolved** |
 | M-3 | No correlation/concentration control | **Resolved** |
 | L-1, L-2, L-4, L-5 | Dead code, no mypy, dead schema, missing index | **Resolved** |
-| M-1, M-2, M-4, M-6, M-7, M-8 | Single venue, missing modules, long-only, unused 4h, scheduler drops, snapshots unread | **Open** — see below |
+| M-4 | Long-only | **On trial** — shorts run on paper since 2026-12-31, in their own book |
+| M-1, M-2, M-6, M-7, M-8 | Single venue, missing modules, unused 4h, scheduler drops, snapshots unread | **Open** — see below |
 
 **Two findings that measurement has now answered, and the answers are not
 comfortable:**
@@ -39,6 +40,70 @@ comfortable:**
 > needs confirming on real data before any conclusion is drawn.
 
 ---
+
+## Short selling, and the first test on unseen prices — 2026-12-31
+
+**Data.** Daily Kraken prices for 95 coins, scored on 546 days from 3 July
+2025 to 30 December 2026. AR, BNB, HBAR, HYPE and PUMP are missing. DOGE,
+SHIB, PEPE, BONK, FLOKI, MOG and SEI stop between August and November 2026.
+Only coins that still trade today are included, which flatters buys and works
+against shorts.
+
+### The buy rule failed the test it was promised
+
+The parameters were frozen on 30 August. This is the one test on later prices.
+
+| 30 Aug to 30 Dec 2026 | Buys | Winners | Per trade |
+|---|---|---|---|
+| The model as it runs | 48 | 23% | **-0.43R** |
+| The model without the market filter | 80 | 24% | -0.40R |
+| Random coins, same market filter | about 99 | | -0.31R |
+
+It did better than only 11 of 100 random portfolios. The live record agrees: 1
+win in the last 17 trades. Four months is a short time and the market turned
+in the middle of it, but nothing here supports trusting the buy signals.
+
+### Shorting: every version that was tried
+
+In a falling or mixed market, with the buy rule's own stop, target and time
+limit, after fees, slippage and 3 bps a day of funding. "Range" redraws whole
+weeks, because shorts opened in one week win or lose together.
+
+| # | Rule | Shorts | Winners | Per short | Range |
+|---|---|---|---|---|---|
+| 1 | Lowest composite scores, any coin | 216 | 44% | +0.02R | -0.19 to +0.22 |
+| 2 | The same, after the live liquidity gate | 16 | 44% | +0.19R | -0.40 to +0.87 |
+| 3 | Lowest composite scores among coins that pass the gate | 30 | 63% | +0.80R | +0.31 to +1.24 |
+| 4 | **Used:** reversed score, but liquidity still counts in favour | 95 | 57% | +0.30R | +0.03 to +0.57 |
+
+Version 1 was fixed before any result was seen, and it is worth nothing: random
+shorts did better half the time. The replay of the live code then showed why it
+could not work here anyway. Nine in ten of the five weakest coins were too thin
+to trade, because being thin lowers the score. Version 4 removes that. It is not
+the version with the best number. It was preferred to version 3 because it has
+three times the trades and because version 3 still ranks a thin coin as a better
+short than a liquid one.
+
+What speaks for version 4: random shorts earned +0.02R and none of 200 random
+portfolios beat it; the coins it likes least earned nothing; all twelve
+stop-and-target shapes were positive; it survives doubled costs (+0.23R) and
+entering a day later (+0.27R).
+
+What speaks against it: it is the fourth attempt on the same data; 88 of its 95
+shorts come from one falling market; two thirds of the profit came from January
+2026 alone, and without that month it earned +0.12R with a range that includes
+zero.
+
+**The live code, replayed.** The real pipeline was run one day at a time from 16
+November 2025 to 30 December 2026 with only the clock faked. With the live limit
+of five positions and the correlation gate, the short book closed 60 trades, 48%
+winners, +$1,423 on $10,000, with a largest fall of 5%. The buy book closed 40
+trades, 28% winners, -$873, and was identical with shorts on and off. Every short
+was recomputed from raw prices by separate code: 64 of 64 matched to the cent,
+and one was correctly refused because its target fell below zero.
+
+**Conclusion.** Shorting is a lead worth recording on paper. It is not evidence
+for using money, and the limits above are now frozen.
 
 ## Outage and live record — 2026-12-30
 
@@ -74,8 +139,8 @@ statistically established. Five trades held during a fall are close to one
 bet, so 29 trades are far fewer than 29 independent observations.
 
 This is also the first data the research never saw. Prices from 30 August
-onward were not used in any of the eight validation runs, so the frozen
-parameters can now be tested once, honestly, on that period.
+onward were not used in any of the eight validation runs. That test has now
+been done; see the section above.
 
 ## Empirical verdict — 2026-08-30
 
@@ -770,7 +835,8 @@ are effectively three, adding genuinely orthogonal inputs — funding rates,
 open interest, TVL — is now the highest-value extension rather than a
 completeness exercise.
 
-**M-4 Long-only.** Structural idleness in bear regimes remains.
+**M-4 Long-only.** On trial since 2026-12-31: shorts are recorded on paper in
+their own book.
 
 **M-6 4h data ingested, never scored.** Storage spent on data nothing uses.
 

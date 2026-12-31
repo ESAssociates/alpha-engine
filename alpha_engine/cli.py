@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 from sqlalchemy import select
@@ -17,8 +17,13 @@ from sqlalchemy import select
 import alpha_engine.database.repository  # noqa: F401 — ensure models registered
 from alpha_engine.core.display import format_price
 from alpha_engine.core.logging import get_logger
+from alpha_engine.core.side import Side, gross_pnl, risk_per_unit
 from alpha_engine.database.engine import get_session_factory, init_db
 from alpha_engine.database.models import IngestionRun
+
+if TYPE_CHECKING:
+    from alpha_engine.database.models import PaperTrade
+    from alpha_engine.reporting.performance import LedgerPerformance
 
 app = typer.Typer(help="Alpha Engine — crypto research platform CLI", no_args_is_help=True)
 log = get_logger(__name__)
@@ -162,6 +167,7 @@ def cmd_signals(
     ),
 ) -> None:
     """Scan the universe, print qualified trade cards, track them on paper."""
+    from alpha_engine.config import get_parameters
     from alpha_engine.scoring.engine import ScoringEngine
     from alpha_engine.signals.generator import SignalGenerator
     from alpha_engine.signals.paper import PaperTrader
@@ -169,16 +175,22 @@ def cmd_signals(
     init_db()
     with get_session_factory()() as session:
         scan = ScoringEngine().scan(session)
-        signals = SignalGenerator().generate(session, scan)
-
-        watchlist = SignalGenerator().watchlist(session, scan)
+        generator = SignalGenerator()
+        signals = generator.generate(session, scan)
+        n_buys = sum(s.side is Side.LONG for s in signals)
+        watchlist = generator.watchlist(session, scan, n_signals=n_buys)
 
         typer.echo(f"\nRegime: {scan.regime.description}")
-        if not signals:
-            typer.echo("No qualified signals this cycle.")
+        if not n_buys:
+            typer.echo(f"Not buying: {generator.why_no_buys(scan)}")
         for s in [*signals, *watchlist]:
-            label = "LONG" if s.actionable else "WATCHLIST — not actionable"
-            typer.echo(f"\n=== {s.symbol} — {label} (confidence {s.confidence:.0%}) ===")
+            if s.side is Side.SHORT:
+                label = f"SHORT — {get_parameters().shorts.warning}"
+            elif s.actionable:
+                label = f"LONG (confidence {s.confidence:.0%})"
+            else:
+                label = "WATCHLIST — not actionable"
+            typer.echo(f"\n=== {s.symbol} — {label} ===")
             typer.echo(f"  entry  {format_price(s.entry_price)}")
             typer.echo(f"  stop   {format_price(s.stop_price)}")
             typer.echo(f"  target {format_price(s.target_price)}  (R:R {s.risk_reward:.1f})")
@@ -234,7 +246,8 @@ def cmd_run_cycle(
     typer.echo(
         f"cycle: regime={summary.regime} scored={summary.n_scored} "
         f"signals={summary.n_signals} opened={summary.n_paper_opened} "
-        f"closed={summary.n_paper_closed} notified={summary.notified}"
+        f"closed={summary.n_paper_closed} shorts_opened={summary.n_shorts_opened} "
+        f"shorts_closed={summary.n_shorts_closed} notified={summary.notified}"
     )
     # The cycle still ran on stored prices, but whatever schedules it must
     # be able to tell that from a healthy run.
@@ -262,10 +275,12 @@ def cmd_report(
         scan = ScoringEngine().scan(session, persist=False)
         generator = SignalGenerator()
         signals = generator.generate(session, scan)
-        watchlist = generator.watchlist(session, scan)
+        n_buys = sum(s.side is Side.LONG for s in signals)
+        watchlist = generator.watchlist(session, scan, n_signals=n_buys)
         html = render_report(
             session, scan, signals, watchlist,
             starting_capital=params.risk.paper_capital_usd, top=top,
+            short_warning=params.shorts.warning,
         )
     Path(out).write_text(html, encoding="utf-8")
     typer.echo(f"report written to {out}")
@@ -273,7 +288,7 @@ def cmd_report(
     if email:
         subject = (
             f"Alpha Engine — {scan.regime.regime.value.upper()} regime, "
-            f"{len(signals)} signal(s), {len(scan.scores)} assets scored"
+            f"{n_buys} signal(s), {len(scan.scores)} assets scored"
         )
         sent = EmailNotifier().send_html(subject, html)
         typer.echo("report emailed" if sent else "email not configured or failed")
@@ -285,11 +300,20 @@ def cmd_performance() -> None:
     from alpha_engine.config import get_parameters
     from alpha_engine.reporting.performance import compute_performance
 
+    capital = get_parameters().risk.paper_capital_usd
     init_db()
     with get_session_factory()() as session:
-        perf = compute_performance(session, get_parameters().risk.paper_capital_usd)
+        buys = compute_performance(session, capital, Side.LONG)
+        shorts = compute_performance(session, capital, Side.SHORT)
 
-    typer.echo(f"\nPaper ledger — {perf.n_closed} closed, {perf.n_open} open")
+    _print_performance("Paper ledger", buys)
+    if shorts.n_closed or shorts.n_open or shorts.n_pending:
+        _print_performance("Shorts (paper test only)", shorts)
+
+
+def _print_performance(title: str, perf: LedgerPerformance) -> None:
+    """Print one book's results."""
+    typer.echo(f"\n{title} — {perf.n_closed} closed, {perf.n_open} open")
     typer.echo("-" * 52)
     if perf.n_closed == 0:
         typer.echo("No closed trades yet.")
@@ -342,6 +366,7 @@ def cmd_validate(
     from alpha_engine.research.portfolio_backtest import run_composite_backtest
     from alpha_engine.research.regime_analysis import analyse
     from alpha_engine.research.regime_candidates import evaluate_candidates
+    from alpha_engine.research.short_study import format_short_table, run_short_study
     from alpha_engine.research.structure_study import (
         format_structure_table,
         run_structure_study,
@@ -546,6 +571,17 @@ def cmd_validate(
                 typer.echo(line)
             typer.echo(f"\n  VERDICT: {structure.verdict}")
 
+        # ---- short selling --------------------------------------------
+        typer.echo(f"\n{'-' * 62}")
+        typer.echo("SHORT SELLING — does it earn anything?")
+        typer.echo("The buy rule turned over, across the whole history, after fees,")
+        typer.echo("slippage and funding. Compare it with its controls, never")
+        typer.echo("with zero: in a falling market almost any short makes money.\n")
+        short_study = run_short_study(panel, params)
+        for line in format_short_table(short_study):
+            typer.echo(line)
+        typer.echo(f"\n  VERDICT: {short_study.verdict}")
+
         typer.echo(f"\n{'=' * 62}")
         typer.echo("Read conservatively. Overlapping forward windows inflate")
         typer.echo("t-statistics, and survivorship is reduced but not removed.")
@@ -597,7 +633,6 @@ def cmd_trades(
             session.scalars(select(PaperTrade).order_by(PaperTrade.opened_at))
         )
         symbols = {a.id: a.symbol for a in session.scalars(select(Asset))}
-        stats = PaperTrader().ledger_stats(session)
 
         if not trades:
             typer.echo("No paper trades recorded yet.")
@@ -609,7 +644,7 @@ def cmd_trades(
         typer.echo(f"{'=' * 100}")
 
         header = (
-            f"{'symbol':<8} {'status':<8} {'opened':<11} {'closed':<11} "
+            f"{'symbol':<8} {'side':<6} {'status':<8} {'opened':<11} {'closed':<11} "
             f"{'entry':>11} {'exit':>11} {'stop':>11} {'qty':>10} "
             f"{'fees':>7} {'P&L':>9} {'R':>6} {'bars':>5} {'why':<8}"
         )
@@ -617,10 +652,10 @@ def cmd_trades(
         typer.echo("-" * len(header))
         for t in trades[-limit:]:
             sym = symbols.get(t.asset_id, "?")
-            risk = (t.entry_price - t.stop_price) * (t.quantity or 0.0)
+            risk = risk_per_unit(Side(t.side), t.entry_price, t.stop_price) * (t.quantity or 0.0)
             r = (t.pnl_usd or 0.0) / risk if risk > 0 else 0.0
             typer.echo(
-                f"{sym:<8} {t.status:<8} "
+                f"{sym:<8} {t.side:<6} {t.status:<8} "
                 f"{t.opened_at:%Y-%m-%d}  "
                 f"{(t.closed_at.strftime('%Y-%m-%d') if t.closed_at else '—'):<11} "
                 f"{format_price(t.entry_price):>11} "
@@ -638,78 +673,96 @@ def cmd_trades(
         typer.echo("AUDIT — every figure recomputed from stored prices")
         typer.echo(f"{'-' * 100}")
 
-        problems: list[str] = []
-        recomputed_total = 0.0
-        wins = 0
-        for t in closed:
-            sym = symbols.get(t.asset_id, "?")
-            qty = t.quantity or 0.0
-            fees = t.fees_usd or 0.0
-            exit_px = t.exit_price or 0.0
-            expected = (exit_px - t.entry_price) * qty - fees
-            stored = t.pnl_usd or 0.0
-            recomputed_total += expected
-            if expected > 0:
-                wins += 1
-            if abs(expected - stored) > 0.01:
-                problems.append(
-                    f"  {sym}: stored P&L ${stored:,.2f} but "
-                    f"(exit {format_price(exit_px)} - entry {format_price(t.entry_price)}) x "
-                    f"{qty:,.4f} - fees ${fees:,.2f} = ${expected:,.2f}"
-                )
-            if fees <= 0:
-                problems.append(
-                    f"  {sym}: zero costs recorded — this trade predates the "
-                    f"fee fix, so its P&L is GROSS and overstated"
-                )
-            if t.exit_reason == "target" and exit_px < t.entry_price:
-                problems.append(f"  {sym}: exited at 'target' below entry price")
-            if t.exit_reason == "stop" and exit_px > t.entry_price:
-                problems.append(f"  {sym}: exited at 'stop' above entry price")
+        # Each book is checked on its own: an error in one must not be able
+        # to cancel out an error in the other.
+        for side, title in ((Side.LONG, "BUYS"), (Side.SHORT, "SHORTS (paper test only)")):
+            book = [t for t in closed if t.side == side.value]
+            if book or side is Side.LONG:
+                typer.echo(f"\n  {title}")
+                _audit_book(side, book, PaperTrader().ledger_stats(session, side), symbols)
 
-        n = len(closed)
-        recomputed_win_rate = (wins / n) if n else 0.0
-        typer.echo(
-            f"  closed trades      ledger {stats['closed']:.0f}   "
-            f"recomputed {n}"
-        )
-        typer.echo(
-            f"  win rate           ledger {stats['win_rate']:.1%}   "
-            f"recomputed {recomputed_win_rate:.1%}"
-        )
-        typer.echo(
-            f"  realized P&L       ledger ${stats['total_pnl_usd']:,.2f}   "
-            f"recomputed ${recomputed_total:,.2f}"
-        )
-        typer.echo(
-            f"  costs charged      ledger ${stats['total_fees_usd']:,.2f}   "
-            f"recomputed ${sum(t.fees_usd or 0 for t in closed):,.2f}"
-        )
-        typer.echo(
-            f"  unrealized (open)  ${stats.get('unrealized_pnl_usd', 0):,.2f} "
-            f"on {stats.get('marked_positions', 0):.0f} marked"
-        )
 
-        drift = abs(recomputed_total - stats["total_pnl_usd"])
-        if drift > 0.01:
+def _audit_book(
+    side: Side, closed: list[PaperTrade], stats: dict[str, float], symbols: dict[int, str]
+) -> None:
+    """Recompute one book from entry, exit, quantity and costs, and compare."""
+    problems: list[str] = []
+    recomputed_total = 0.0
+    wins = 0
+    # A buy earns exit minus entry. A short earns entry minus exit.
+    first, second = ("exit", "entry") if side is Side.LONG else ("entry", "exit")
+    losing_side, winning_side = ("below", "above") if side is Side.LONG else ("above", "below")
+    for t in closed:
+        sym = symbols.get(t.asset_id, "?")
+        qty = t.quantity or 0.0
+        fees = t.fees_usd or 0.0
+        exit_px = t.exit_price or 0.0
+        expected = gross_pnl(side, t.entry_price, exit_px, qty) - fees
+        stored = t.pnl_usd or 0.0
+        recomputed_total += expected
+        if expected > 0:
+            wins += 1
+        if abs(expected - stored) > 0.01:
+            price = {"entry": format_price(t.entry_price), "exit": format_price(exit_px)}
             problems.append(
-                f"  TOTAL MISMATCH: ledger and recomputation differ by ${drift:,.2f}"
+                f"  {sym}: stored P&L ${stored:,.2f} but "
+                f"({first} {price[first]} - {second} {price[second]}) x "
+                f"{qty:,.4f} - fees ${fees:,.2f} = ${expected:,.2f}"
             )
-
-        typer.echo("")
-        if problems:
-            typer.echo("  FINDINGS:")
-            for line in dict.fromkeys(problems):     # de-duplicated, ordered
-                typer.echo(line)
-        else:
-            typer.echo("  No discrepancies. Every stored figure reproduces exactly.")
-
-        if n < 20:
-            typer.echo(
-                f"\n  NOTE: {n} closed trades. Below ~20 these statistics are "
-                f"anecdotes, and a 100% win rate is what a small sample looks "
-                f"like, not what an edge looks like."
+        if fees <= 0:
+            problems.append(
+                f"  {sym}: zero costs recorded — this trade predates the "
+                f"fee fix, so its P&L is GROSS and overstated"
             )
+        moved = gross_pnl(side, t.entry_price, exit_px, 1.0)
+        if t.exit_reason == "target" and moved < 0:
+            problems.append(f"  {sym}: exited at 'target' {losing_side} entry price")
+        if t.exit_reason == "stop" and moved > 0:
+            problems.append(f"  {sym}: exited at 'stop' {winning_side} entry price")
+
+    n = len(closed)
+    recomputed_win_rate = (wins / n) if n else 0.0
+    typer.echo(
+        f"  closed trades      ledger {stats['closed']:.0f}   "
+        f"recomputed {n}"
+    )
+    typer.echo(
+        f"  win rate           ledger {stats['win_rate']:.1%}   "
+        f"recomputed {recomputed_win_rate:.1%}"
+    )
+    typer.echo(
+        f"  realized P&L       ledger ${stats['total_pnl_usd']:,.2f}   "
+        f"recomputed ${recomputed_total:,.2f}"
+    )
+    typer.echo(
+        f"  costs charged      ledger ${stats['total_fees_usd']:,.2f}   "
+        f"recomputed ${sum(t.fees_usd or 0 for t in closed):,.2f}"
+    )
+    typer.echo(
+        f"  unrealized (open)  ${stats.get('unrealized_pnl_usd', 0):,.2f} "
+        f"on {stats.get('marked_positions', 0):.0f} marked"
+    )
+
+    drift = abs(recomputed_total - stats["total_pnl_usd"])
+    if drift > 0.01:
+        problems.append(
+            f"  TOTAL MISMATCH: ledger and recomputation differ by ${drift:,.2f}"
+        )
+
+    typer.echo("")
+    if problems:
+        typer.echo("  FINDINGS:")
+        for line in dict.fromkeys(problems):     # de-duplicated, ordered
+            typer.echo(line)
+    else:
+        typer.echo("  No discrepancies. Every stored figure reproduces exactly.")
+
+    if n < 20:
+        typer.echo(
+            f"\n  NOTE: {n} closed trades. Below ~20 these statistics are "
+            f"anecdotes, and a 100% win rate is what a small sample looks "
+            f"like, not what an edge looks like."
+        )
 
 
 @app.command("journal")
@@ -764,14 +817,17 @@ def cmd_journal(
         for r in rows[:limit]:
             verdict = "TAKEN" if r.taken else "NOT TAKEN"
             typer.echo(f"\n{'-' * 78}")
-            typer.echo(f"{r.ts:%Y-%m-%d %H:%M} UTC  {r.symbol}  —  {verdict}")
+            side = Side(r.side)
+            label = f"{r.symbol} SHORT (paper test)" if side is Side.SHORT else r.symbol
+            typer.echo(f"{r.ts:%Y-%m-%d %H:%M} UTC  {label}  —  {verdict}")
             typer.echo(f"{'-' * 78}")
-            risk = r.entry_price - r.stop_price
+            risk = risk_per_unit(side, r.entry_price, r.stop_price)
+            where = "below" if side is Side.LONG else "above"
             typer.echo(f"  entry    {format_price(r.entry_price):>14}")
             typer.echo(
                 f"  stop     {format_price(r.stop_price):>14}   "
                 f"(risk {format_price(risk)}/unit, "
-                f"{(risk / r.entry_price * 100) if r.entry_price else 0:.1f}% below entry)"
+                f"{(risk / r.entry_price * 100) if r.entry_price else 0:.1f}% {where} entry)"
             )
             typer.echo(
                 f"  target   {format_price(r.target_price):>14}   (R:R {r.risk_reward:.1f})"
@@ -794,7 +850,8 @@ def cmd_journal(
             if r.taken:
                 match = [
                     t for t in outcomes.get(r.symbol, [])
-                    if abs((_as_utc(t.opened_at) - _as_utc(r.ts)).total_seconds()) < 3600
+                    if t.side == r.side
+                    and abs((_as_utc(t.opened_at) - _as_utc(r.ts)).total_seconds()) < 3600
                 ]
                 if match:
                     t = match[0]

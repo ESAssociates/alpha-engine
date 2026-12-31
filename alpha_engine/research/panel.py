@@ -37,6 +37,7 @@ from alpha_engine.config import Parameters
 from alpha_engine.core.logging import get_logger
 from alpha_engine.database.models import Asset
 from alpha_engine.factors.registry import build_factors
+from alpha_engine.signals.rules import turned_over
 
 log = get_logger(__name__)
 
@@ -112,6 +113,39 @@ def regime_series(btc_close: pd.Series, params) -> pd.Series:
     out[(btc_close < slow) & (fast < slow)] = "bear"
     out[slow.isna()] = "unknown"
     return out
+
+
+def short_scores(panel: ScorePanel, params: Parameters) -> pd.DataFrame:
+    """The live short score for every coin on every date.
+
+    Same arithmetic as ``rules.side_score``: each factor is reversed unless
+    it is listed in ``shorts.shared_factors``, then weighted as usual.
+    """
+    index, columns = panel.composite.index, panel.composite.columns
+    total = pd.DataFrame(0.0, index=index, columns=columns)
+    weight = pd.DataFrame(0.0, index=index, columns=columns)
+    for name, scores in panel.factor_scores.items():
+        w = params.scoring.weights.get(name, 0.0)
+        aligned = scores.reindex(index=index, columns=columns)
+        value = 100.0 - aligned if turned_over(name, params) else aligned
+        total += value.fillna(0.0) * w
+        weight += aligned.notna().astype(float) * w
+    return (total / weight.replace(0.0, np.nan)).where(panel.composite.notna())
+
+
+def tradeable_mask(panel: ScorePanel, params: Parameters) -> pd.DataFrame:
+    """True where a coin passed the live liquidity gate on that date."""
+    gate = params.liquidity_gate
+    index, columns = panel.composite.index, panel.composite.columns
+    if not gate.enabled:
+        return pd.DataFrame(True, index=index, columns=columns)
+    traded = {
+        symbol: (panel.bars[symbol]["close"] * panel.bars[symbol]["volume"])
+        .rolling(gate.lookback_bars)
+        .mean()
+        for symbol in columns
+    }
+    return pd.DataFrame(traded).reindex(index=index, columns=columns) >= gate.min_adv_usd
 
 
 # ----------------------------------------------------------------------

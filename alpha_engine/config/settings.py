@@ -107,6 +107,7 @@ class BacktestParams(BaseModel):
     initial_capital_usd: float = Field(gt=0)
     fee_bps_per_side: float = Field(ge=0)
     slippage_bps: float = Field(ge=0)
+    short_funding_bps_per_day: float = Field(default=3.0, ge=0)
     risk_per_trade_fraction: float = Field(gt=0, le=0.1)
     max_position_fraction: float = Field(gt=0, le=1.0)
     max_holding_bars: int = Field(ge=1)
@@ -229,6 +230,30 @@ class SignalParams(BaseModel):
         return v
 
 
+class ShortParams(BaseModel):
+    """Short selling, on paper only.
+
+    ``min_score`` works like ``signals.min_composite``: the lowest short
+    score that qualifies in each regime, where above 100 means "never".
+    """
+
+    enabled: bool = False
+    warning: str = "Not for real money."
+    top_n: int = Field(default=5, ge=1)
+    min_score: dict[str, float] = Field(
+        default_factory=lambda: {"bull": 101.0, "neutral": 80.0, "bear": 70.0}
+    )
+    shared_factors: list[str] = Field(default_factory=lambda: ["liquidity"])
+
+    @field_validator("min_score")
+    @classmethod
+    def _all_regimes_present(cls, v: dict[str, float]) -> dict[str, float]:
+        missing = {"bull", "neutral", "bear"} - set(v)
+        if missing:
+            raise ValueError(f"missing regime keys: {missing}")
+        return v
+
+
 class LiquidityGateParams(BaseModel):
     """Hard capacity constraints — distinct from the liquidity factor."""
 
@@ -281,11 +306,20 @@ class Parameters(BaseModel):
     scoring: ScoringParams
     regime: RegimeParams
     signals: SignalParams
+    shorts: ShortParams = Field(default_factory=ShortParams)
     liquidity_gate: LiquidityGateParams
     concentration: ConcentrationParams
     data_gate: DataGateParams
     risk: RiskParams
     strategies: dict[str, dict] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _shared_factors_exist(self) -> Parameters:
+        """A misspelt factor would silently be turned over instead of kept."""
+        unknown = set(self.shorts.shared_factors) - set(self.scoring.weights)
+        if unknown:
+            raise ValueError(f"shorts.shared_factors: unknown factor {sorted(unknown)}")
+        return self
 
 
 def _default_yaml_path() -> Path:

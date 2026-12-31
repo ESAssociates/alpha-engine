@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from alpha_engine.core.side import Side, risk_per_unit
 from alpha_engine.database.models import Asset, PaperTrade
 
 
@@ -39,6 +40,7 @@ class TradeRow(BaseModel):
     """One closed paper trade, flattened for reporting."""
 
     symbol: str
+    side: Side = Side.LONG
     opened_at: datetime
     closed_at: datetime
     entry_price: float
@@ -94,12 +96,13 @@ def _aware(dt: datetime | None) -> datetime | None:
 
 
 def _row(trade: PaperTrade, symbol: str) -> TradeRow:
-    risk_per_unit = trade.entry_price - trade.stop_price
+    side = Side(trade.side)
     qty = trade.quantity or 0.0
-    risk_usd = risk_per_unit * qty
+    risk_usd = risk_per_unit(side, trade.entry_price, trade.stop_price) * qty
     pnl = trade.pnl_usd or 0.0
     return TradeRow(
         symbol=symbol,
+        side=side,
         opened_at=_aware(trade.opened_at),
         closed_at=_aware(trade.closed_at) or _aware(trade.opened_at),
         entry_price=trade.entry_price,
@@ -116,16 +119,19 @@ def _row(trade: PaperTrade, symbol: str) -> TradeRow:
 
 
 def compute_performance(
-    session: Session, starting_capital: float
+    session: Session, starting_capital: float, side: Side = Side.LONG
 ) -> LedgerPerformance:
-    """Summarize the entire paper-trading ledger.
+    """Summarize one book of the paper-trading ledger.
 
     Args:
         session: Open DB session.
         starting_capital: Simulated capital the ledger began with.
+        side: Which book. Buys and shorts are never averaged together.
     """
     symbols = {a.id: a.symbol for a in session.scalars(select(Asset))}
-    all_trades = list(session.scalars(select(PaperTrade)))
+    all_trades = list(
+        session.scalars(select(PaperTrade).where(PaperTrade.side == side.value))
+    )
     closed = sorted(
         [t for t in all_trades if t.status == "closed"],
         key=lambda t: _aware(t.closed_at) or _aware(t.opened_at),

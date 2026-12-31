@@ -11,11 +11,15 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, model_validator
 
+from alpha_engine.core.side import Side, geometry_ok
+
 
 class TradeSignal(BaseModel):
-    """One fully-specified long swing setup."""
+    """One fully-specified swing setup, long or short."""
 
     symbol: str
+    #: Shorts are a paper-only experiment; see ``shorts`` in settings.yaml.
+    side: Side = Side.LONG
     created_at: datetime
     regime: str
 
@@ -40,6 +44,9 @@ class TradeSignal(BaseModel):
 
     @model_validator(mode="after")
     def _geometry_sane(self) -> TradeSignal:
-        if not self.stop_price < self.entry_price < self.target_price:
-            raise ValueError("long signal requires stop < entry < target")
+        if not geometry_ok(self.side, self.entry_price, self.stop_price, self.target_price):
+            order = (
+                "stop < entry < target" if self.side is Side.LONG else "target < entry < stop"
+            )
+            raise ValueError(f"{self.side.value} signal requires {order}")
         return self

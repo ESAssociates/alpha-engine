@@ -4,8 +4,11 @@ Integrity rules (non-negotiable):
 - Signals form on bar close; fills happen at the NEXT bar's open.
 - Slippage always moves the price against the trader; fees on every side.
 - If one bar touches both stop and target, the STOP is assumed hit first.
-- Stops are evaluated against the entry bar too (the fill bar's low).
+- Stops are evaluated against the entry bar too (the fill bar's low, or
+  its high for a short).
 - The engine, not the strategy, owns position sizing and exits.
+- Longs and shorts run through the same code. Only the arithmetic in
+  ``core.side`` knows which way round a trade is.
 """
 
 from __future__ import annotations
@@ -25,6 +28,16 @@ from alpha_engine.backtesting.schemas import (
 from alpha_engine.backtesting.strategy import Strategy
 from alpha_engine.config.settings import BacktestParams
 from alpha_engine.core.logging import get_logger
+from alpha_engine.core.side import (
+    Side,
+    entry_fill,
+    exit_fill,
+    funding_cost,
+    gross_pnl,
+    risk_per_unit,
+    stop_hit,
+    target_hit,
+)
 
 log = get_logger(__name__)
 
@@ -42,6 +55,7 @@ class _OpenPosition:
     stop_price: float
     target_price: float | None
     entry_fee: float
+    side: Side
 
 
 class Backtester:
@@ -106,7 +120,7 @@ class Backtester:
             # -- 3. strategy decision on bar close ------------------------
             signal = strategy.on_bar(df.iloc[: i + 1], in_position=position is not None)
             if signal is not None:
-                if signal.action is SignalAction.ENTER_LONG and position is None:
+                if signal.action.side is not None and position is None:
                     pending = signal
                 elif signal.action is SignalAction.EXIT and position is not None:
                     pending_exit = True
@@ -114,7 +128,9 @@ class Backtester:
             # -- 4. mark to market ---------------------------------------
             unrealized = 0.0
             if position is not None:
-                unrealized = (float(bar["close"]) - position.entry_price) * position.quantity
+                unrealized = gross_pnl(
+                    position.side, position.entry_price, float(bar["close"]), position.quantity
+                )
             curve.append(EquityPoint(ts=bar["ts"], equity=equity + unrealized))
 
         # -- close any open position at the final close -------------------
@@ -148,11 +164,12 @@ class Backtester:
         self, signal: Signal, bar: pd.Series, i: int, equity: float
     ) -> tuple[_OpenPosition | None, float]:
         """Fill an entry at this bar's open with slippage; size by risk."""
-        fill = float(bar["open"]) * (1 + self._slip)
+        side = signal.action.side
+        fill = entry_fill(side, float(bar["open"]), self._slip)
         stop = float(signal.stop_price)  # validated non-None for entries
-        per_unit_risk = fill - stop
+        per_unit_risk = risk_per_unit(side, fill, stop)
         if per_unit_risk <= 0:
-            log.debug("entry skipped at %s: stop above fill price", bar["ts"])
+            log.debug("entry skipped at %s: price opened beyond the stop", bar["ts"])
             return None, equity
 
         risk_budget = equity * self._p.risk_per_trade_fraction
@@ -173,6 +190,7 @@ class Backtester:
                 stop_price=stop,
                 target_price=signal.target_price,
                 entry_fee=fee,
+                side=side,
             ),
             equity,
         )
@@ -182,12 +200,13 @@ class Backtester:
         self, pos: _OpenPosition, bar: pd.Series, i: int
     ) -> tuple[float | None, str]:
         """Stop first, then target, then time stop. Conservative by design."""
-        if float(bar["low"]) <= pos.stop_price:
-            return pos.stop_price * (1 - self._slip), "stop"
-        if pos.target_price is not None and float(bar["high"]) >= pos.target_price:
-            return pos.target_price * (1 - self._slip), "target"
+        low, high = float(bar["low"]), float(bar["high"])
+        if stop_hit(pos.side, low, high, pos.stop_price):
+            return exit_fill(pos.side, pos.stop_price, self._slip), "stop"
+        if pos.target_price is not None and target_hit(pos.side, low, high, pos.target_price):
+            return exit_fill(pos.side, pos.target_price, self._slip), "target"
         if i - pos.entry_index >= self._p.max_holding_bars:
-            return float(bar["close"]) * (1 - self._slip), "time"
+            return exit_fill(pos.side, float(bar["close"]), self._slip), "time"
         return None, ""
 
     # ------------------------------------------------------------------
@@ -202,9 +221,16 @@ class Backtester:
         priced: bool = False,
     ) -> tuple[float, TradeRecord]:
         """Realize a position at ``price`` (slippage applied unless priced)."""
-        fill = price if priced else price * (1 - self._slip)
+        fill = price if priced else exit_fill(pos.side, price, self._slip)
         exit_fee = pos.quantity * fill * self._fee
-        gross = (fill - pos.entry_price) * pos.quantity
+        exit_fee += funding_cost(
+            pos.side,
+            pos.quantity * pos.entry_price,
+            pos.entry_ts,
+            ts,
+            self._p.short_funding_bps_per_day,
+        )
+        gross = gross_pnl(pos.side, pos.entry_price, fill, pos.quantity)
         net = gross - exit_fee  # entry fee already deducted from equity
         equity += net
         trade = TradeRecord(
@@ -219,5 +245,6 @@ class Backtester:
             exit_reason=reason,
             stop_price=pos.stop_price,
             target_price=pos.target_price,
+            side=pos.side,
         )
         return equity, trade

@@ -86,7 +86,8 @@ alpha-engine/
 │   │   └── settings.py    (308)   Two-tier configuration, all Pydantic models
 │   ├── core/
 │   │   ├── exceptions.py   (21)   Exception hierarchy
-│   │   └── logging.py      (41)   Structured logging setup
+│   │   ├── logging.py      (41)   Structured logging setup
+│   │   └── side.py        (101)   Long and short arithmetic, in one place
 │   ├── database/
 │   │   ├── models.py      (180)   SQLAlchemy ORM — 6 tables
 │   │   ├── engine.py       (50)   Engine and session factory
@@ -113,7 +114,8 @@ alpha-engine/
 │   │   ├── schemas.py      (53)   Regime, AssetScore, ScanResult
 │   │   └── strategy_helpers.py (29) Weighted composite maths
 │   ├── signals/
-│   │   ├── generator.py   (181)   Trade card construction
+│   │   ├── rules.py        (95)   Which coins qualify, and stop/target levels
+│   │   ├── generator.py   (281)   Trade card construction
 │   │   ├── paper.py       (269)   Simulated ledger
 │   │   └── schemas.py      (45)   TradeSignal
 │   ├── risk/
@@ -135,7 +137,8 @@ alpha-engine/
 │   │   ├── panel.py       (210)   Point-in-time score reconstruction
 │   │   ├── validation.py  (250)   IC, buckets, factor correlation
 │   │   ├── composite_strategy.py (75) Production rule as a Strategy
-│   │   └── portfolio_backtest.py (150) Pooled historical simulation
+│   │   ├── portfolio_backtest.py (198) Pooled historical simulation
+│   │   └── short_study.py (247)   Does the short rule beat a coin flip?
 │   ├── reporting/
 │   │   └── performance.py (210)   Ledger analytics, weekly buckets
 │   └── dashboard/
@@ -240,6 +243,7 @@ One row per asset per scan. The raw material for future weight estimation.
 |--------|------|-------|
 | `id` | Integer PK | |
 | `asset_id` | FK → assets | |
+| `side` | String(8) | `long` or `short`. Rows from before shorts existed are `long` |
 | `status` | String(8) | `pending` → `open` → `closed` |
 | `opened_at` | DateTime(tz) | Signal formation time |
 | `signal_price` | Float | Bar **close** when signal formed |
@@ -247,7 +251,7 @@ One row per asset per scan. The raw material for future weight estimation.
 | `stop_price` / `target_price` | Float | Re-derived from the fill |
 | `quantity` | Float | |
 | `size_usd` | Float | |
-| `fees_usd` | Float | Cumulative both-side costs |
+| `fees_usd` | Float | Cumulative both-side costs, plus funding for a short |
 | `regime_at_entry` | String(16) | |
 | `composite_at_entry` | Float | For later score-vs-outcome analysis |
 | `confidence` | Float | |
@@ -615,6 +619,37 @@ conviction-based.
 Reasoning strings list the composite and rank, the three highest-scoring
 factors, the stop construction, and any capacity trimming applied.
 
+### 10.2b Shorts — a paper test
+
+Switched on with `shorts.enabled`. A short needs its own score, computed by
+`rules.side_score`: every factor is reversed (`100 − score`) except those in
+`shorts.shared_factors`, then weighted as usual.
+
+```
+short score = 0.25·(100−trend) + 0.25·(100−momentum) + 0.15·(100−volume)
+            + 0.15·(100−volatility) + 0.20·liquidity
+
+stop        = entry + 2.0 × ATR
+target      = entry − 2.0 × (stop − entry)
+```
+
+Liquidity keeps its direction because a coin that is easy to trade is better
+for a short too; a thin one can jump far past its stop. Coins that fail the
+liquidity gate are skipped **before** the five places are given out.
+
+The limits are the buy limits with the market reversed: BEAR 70, NEUTRAL 80,
+BULL 101 (never). `tests/test_side.py` fails if one is changed without the
+other. Shorts carry `confidence = 0.0`, because nothing measured supports a
+number.
+
+What this rule did on past prices, and the versions that were tried before
+it, are in `AUDIT.md` (2026-12-31).
+
+### 10.2c Saying why nothing happened
+
+`why_no_buys` and `why_no_shorts` return one plain sentence each, printed in
+the Telegram message whenever a cycle produces no buy, or no short is open.
+
 ### 10.3 Watchlist — near-miss publication
 
 `SignalGenerator.watchlist(session, scan, n_signals)`
@@ -733,13 +768,32 @@ cost model and paper results remain directly comparable to backtests.
 
 ### 12.3 Dedupe and exposure
 
-At most one **live** position per asset (pending or open). Exposure counts
-pending trades, since they are committed decisions.
+At most one **live** position per asset (pending or open), in either
+direction. Exposure counts pending trades, since they are committed decisions.
+A pending trade that is never filled becomes `expired` after
+`max_pending_hours`; one whose levels are impossible becomes `invalid`. Neither
+counts as a result.
 
-### 12.4 Known gaps
+### 12.4 Two books
 
-Pending trades never expire (`AUDIT.md` H-5). Administrative rejections are
-recorded as zero-PnL closed trades and counted as losses (H-6).
+Buys and shorts are kept apart, so that the test cannot change the record it is
+compared with:
+
+| | Buys | Shorts |
+|---|---|---|
+| Position limit | 5, counting buys only | 5, counting shorts only |
+| Exposure limit | 80%, counting buys only | 80%, counting **both** books |
+| Correlation gate | against open buys | against open shorts |
+| Statistics | `ledger_stats(session, Side.LONG)` | `ledger_stats(session, Side.SHORT)` |
+
+A short is sold at `open × (1 − slippage)` and bought back at
+`price × (1 + slippage)`. It also pays `short_funding_bps_per_day` for every
+calendar day touched. Real funding often pays shorts instead of charging them,
+so this is on the cautious side, except when a coin is falling hard and
+everyone is short.
+
+Not modelled: whether a coin has a futures contract on your exchange, margin
+calls, and prices that jump past the stop.
 
 ---
 
@@ -774,10 +828,13 @@ class Strategy(ABC):
 `Signal` requires `stop_price` for entries — a trade without a defined
 invalidation point is not researchable. Enforced by a Pydantic validator.
 
-The only implementation is `MovingAverageCrossStrategy` (fast/slow SMA cross,
-ATR stop, fixed R:R), which exists to validate the engine and to serve as the
-performance floor. **It is not a recommendation, and the composite scoring
-model has no strategy implementation** (`AUDIT.md` C-1).
+`MovingAverageCrossStrategy` (fast/slow SMA cross, ATR stop, fixed R:R) exists
+to validate the engine and to serve as the performance floor. The live rule is
+`CompositeScoreStrategy` (§13b.3).
+
+`ENTER_SHORT` runs through the same loop as `ENTER_LONG`. All arithmetic that
+depends on direction lives in `core/side.py`. A property test shorts a price
+path and buys its mirror image, and requires identical results.
 
 ### 13.4 Metrics — `backtesting/metrics.py`
 
@@ -855,8 +912,11 @@ The production decision rule expressed as a `Strategy`:
 
 ```
 enter when   rank <= top_n
-             AND composite >= min_composite[regime on that date]
+             AND score >= limit[regime on that date]
 ```
+
+The score and the limits are those of the chosen side, taken from
+`signals/rules.py`, which the live generator also uses.
 
 Scores and regimes arrive as point-in-time series; the backtest engine then
 applies next-open fills, fees, slippage, and the stop-first rule.
@@ -871,6 +931,13 @@ those hides whether a poor result came from the signal or from the sizing.
 Regime attribution uses the **decision** bar, not the fill bar — a fill lands
 one bar after the decision, and the regime can flip in between.
 
+### 13b.4b Short-selling study — `research/short_study.py`
+
+Runs the short rule beside its opposite and twenty random portfolios with the
+same score persistence, all restricted to coins that pass the liquidity gate
+and weighted to the market states the rule traded in. Reports a range from
+redrawing whole weeks, and the result without the best month.
+
 ### 13b.5 Command
 
 ```
@@ -884,14 +951,16 @@ factor correlation matrix with its worst pair, and out-of-sample fold results.
 
 ## 14. Performance analytics
 
-`reporting/performance.py::compute_performance(session, starting_capital)`
+`reporting/performance.py::compute_performance(session, starting_capital, side)`
+
+Covers one book at a time; buys by default.
 
 Produces `LedgerPerformance`: totals, win rate, profit factor, expectancy in
 dollars **and in R**, average winner/loser, max drawdown over the realized
 equity path, best/worst trade, exit-reason mix, weekly buckets with cumulative
 PnL, and flattened rows for open, pending, and closed trades.
 
-**R-multiple** per trade: `pnl / ((entry − stop) × quantity)` — PnL expressed
+**R-multiple** per trade: `pnl / (|entry − stop| × quantity)` — PnL expressed
 in units of the risk originally taken.
 
 **Weekly buckets** because a swing system produces few trades: daily PnL is
@@ -921,7 +990,8 @@ per day.
 
 | Content | Rule |
 |---------|------|
-| Actionable signals | Always send — rare and consequential |
+| Buy signals | Always send — rare and consequential |
+| Shorts | Once, when opened. Labelled as a paper test, with `shorts.warning` on top. Refusals are in the journal only |
 | Position closes | Always send |
 | Watchlist cards | Send when the symbol **set** changes, or once per calendar day, whichever comes first |
 | Heartbeat | Every message carries `run: YYYY-MM-DD HH:MM UTC` |
@@ -1050,6 +1120,7 @@ mathematics is pinned to hand-computed expected values.
 | `test_regime.py` / `test_notifications.py` | 10 | All three regimes; formatting and degradation |
 | `test_migrate.py` / `test_repository.py` / `test_pipeline.py` | 12 | Schema evolution, upserts, full cycle |
 | `test_ingestion.py` / `test_walkforward.py` / `test_config.py` | 8 | Mocked providers, leakage-free folds, shipped config validity |
+| `test_side.py` / `test_shorts.py` / `test_short_study.py` | 50+ | Short arithmetic, separate books, and a study that finds an edge only when there is one |
 
 Notable property tests: factor lookahead invariance; watchlist entries can
 never reach the ledger by any path; six cycles in one day produce exactly one
@@ -1102,6 +1173,7 @@ Every value in `config/settings.yaml`.
 | `max_position_fraction` | 0.25 | |
 | `max_holding_bars` | 30 | Time stop |
 | `annualization_days` | 365 | |
+| `short_funding_bps_per_day` | 3 | Assumed cost of holding a short |
 
 ### walkforward
 `train_bars` 500 · `test_bars` 125 · `step_bars` 125
@@ -1131,6 +1203,10 @@ liquidity: `window` 30
 `expected_holding_bars` 20 · `watchlist_enabled` true ·
 `watchlist_top_n` 5 · `watchlist_min_composite` 70 ·
 `watchlist_near_miss_margin` 15
+
+### shorts
+`enabled` true · `warning` text shown on every short · `top_n` 5 ·
+`min_score` {bull 101, neutral 80, bear 70} · `shared_factors` [liquidity]
 
 ### liquidity_gate
 `enabled` true · `lookback_bars` 30 · `min_adv_usd` 250,000 ·

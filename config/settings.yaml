@@ -61,6 +61,11 @@ backtest:
   fee_bps_per_side: 10
   # Adverse price movement applied to every fill, basis points.
   slippage_bps: 5
+  # Daily cost of holding a short, basis points of its size. A short needs
+  # a futures contract, and futures charge or pay "funding" several times a
+  # day. It often pays shorts, but not when a coin is falling hard, so the
+  # model always assumes a cost. 3 = 0.01% every eight hours.
+  short_funding_bps_per_day: 3
   # Fraction of current equity risked per trade (distance to stop).
   risk_per_trade_fraction: 0.01
   # Hard cap: no position may exceed this fraction of equity.
@@ -175,6 +180,32 @@ signals:
   # points of the active threshold. In a BEAR regime (threshold > 100)
   # the floor above governs instead, since nothing can be near-miss.
   watchlist_near_miss_margin: 15
+
+shorts:
+  # SHORT SELLING — a PAPER TEST. Nothing is ever sold anywhere.
+  #
+  # The rule is the buy rule turned over: weak coins in a falling market
+  # instead of strong coins in a rising one, the stop above the entry and
+  # the target below. The stop distance, target and time limit are the ones
+  # above, so none of them was tuned to make past shorts look good.
+  #
+  # Shorts have their own book: their own limit on open positions and their
+  # own results, so the test cannot change the record of the buys.
+  enabled: true
+  # Printed on every short message and in the weekly report.
+  warning: "Paper test only. Do not copy it with real money. It made money on past prices, but nearly all of it in one falling market, which is not proof."
+  # At most this many coins may qualify per scan. Coins too thin to trade
+  # are skipped and do not use up a place.
+  top_n: 5
+  # Lowest short score that qualifies, PER REGIME. These are the buy limits
+  # above with the market reversed. Above 100 means never.
+  min_score:
+    bull: 101
+    neutral: 80
+    bear: 70
+  # The short score reverses every factor except these. A coin that is easy
+  # to trade is better for a short too, so liquidity keeps its direction.
+  shared_factors: ["liquidity"]
 
 liquidity_gate:
   # Two DIFFERENT liquidity questions, answered with different data:

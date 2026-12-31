@@ -19,6 +19,7 @@ research; decisions remain human.
 | 6 | Signals + risk + paper-trading ledger | ✅ |
 | 7 | Full automation: Telegram alerts, cloud scheduler, HTML report | ✅ |
 | 8 | Live on its own machine: permanent trade record, backups, alarms | ✅ |
+| 9 | Short selling, on paper only and in its own book | On trial |
 
 ## Running it live
 
@@ -53,7 +54,7 @@ pytest                        # run the test suite
 ```
 alpha_engine/
   config/        two-tier config (env secrets + YAML parameters)
-  core/          logging, exceptions
+  core/          logging, exceptions, long/short arithmetic
   database/      SQLAlchemy models, engine, repositories
   market_data/   providers, quality checks, universe, ingestion
   backtesting/   event-driven engine, metrics, walk-forward, strategies

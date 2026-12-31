@@ -53,6 +53,7 @@ def frictionless(**overrides) -> BacktestParams:
         "initial_capital_usd": 10_000.0,
         "fee_bps_per_side": 0.0,
         "slippage_bps": 0.0,
+        "short_funding_bps_per_day": 0.0,
         "risk_per_trade_fraction": 0.01,
         "max_position_fraction": 0.25,
         "max_holding_bars": 100,
@@ -174,3 +175,117 @@ def test_open_position_closed_at_end_of_data() -> None:
     assert result.trades[0].exit_reason == "end_of_data"
     assert result.trades[0].entry_price == pytest.approx(100.0)
     assert result.final_equity == pytest.approx(10_000 + 10 * 3.0)  # closed @103
+
+
+# ---------------------------------------------------------------- shorts
+
+SHORT = Signal(action=SignalAction.ENTER_SHORT, stop_price=110.0, target_price=80.0)
+
+
+def test_a_short_wins_when_the_price_falls_to_its_target() -> None:
+    df = bars([(100, 101, 99, 100), (100, 101, 99, 100),
+               (100, 101, 99, 100), (90, 92, 78, 82)])
+    result = Backtester(frictionless()).run(df, ScriptedStrategy({1: SHORT}))
+    trade = result.trades[0]
+    assert trade.side.value == "short"
+    assert trade.exit_reason == "target"
+    assert trade.exit_price == pytest.approx(80.0)
+    assert trade.quantity == pytest.approx(10.0)       # $100 risk / $10 per unit
+    assert trade.pnl_usd == pytest.approx(200.0)
+    assert trade.r_multiple == pytest.approx(2.0)
+
+
+def test_a_short_loses_one_risk_unit_when_the_price_rises_to_its_stop() -> None:
+    df = bars([(100, 101, 99, 100), (100, 101, 99, 100),
+               (100, 101, 99, 100), (105, 115, 104, 112)])
+    trade = Backtester(frictionless()).run(df, ScriptedStrategy({1: SHORT})).trades[0]
+    assert trade.exit_reason == "stop"
+    assert trade.exit_price == pytest.approx(110.0)
+    assert trade.pnl_usd == pytest.approx(-100.0)
+    assert trade.r_multiple == pytest.approx(-1.0)
+
+
+def test_a_short_is_stopped_when_one_bar_touches_both_levels() -> None:
+    """The bar spans 80 and 110. The unlucky order is the one assumed."""
+    df = bars([(100, 101, 99, 100), (100, 101, 99, 100),
+               (100, 101, 99, 100), (100, 115, 75, 90)])
+    trade = Backtester(frictionless()).run(df, ScriptedStrategy({1: SHORT})).trades[0]
+    assert trade.exit_reason == "stop"
+
+
+def test_a_short_pays_slippage_fees_and_funding() -> None:
+    """Every cost by hand: 10 bps fee, 10 bps slippage, 3 bps a day funding."""
+    df = bars([(100, 101, 99, 100), (100, 101, 99, 100),
+               (100, 101, 99, 100), (90, 92, 78, 82)])
+    costed = frictionless(
+        fee_bps_per_side=10.0, slippage_bps=10.0, short_funding_bps_per_day=3.0
+    )
+    trade = Backtester(costed).run(df, ScriptedStrategy({1: SHORT})).trades[0]
+    assert trade.entry_price == pytest.approx(99.9)        # sold a little cheaper
+    assert trade.exit_price == pytest.approx(80.08)        # bought back a little dearer
+    qty = 100.0 / (110.0 - 99.9)
+    fees = qty * (99.9 + 80.08) * 0.001
+    funding = qty * 99.9 * 0.0003 * 2                      # held over two days
+    assert trade.quantity == pytest.approx(qty)
+    assert trade.fees_usd == pytest.approx(fees + funding)
+    assert trade.pnl_usd == pytest.approx((99.9 - 80.08) * qty - fees - funding)
+
+
+def test_a_short_is_skipped_when_the_price_opens_above_its_stop() -> None:
+    df = bars([(100, 101, 99, 100), (100, 101, 99, 100), (112, 113, 111, 112)])
+    assert Backtester(frictionless()).run(df, ScriptedStrategy({1: SHORT})).trades == []
+
+
+def test_a_short_needs_a_stop() -> None:
+    with pytest.raises(ValueError, match="ENTER_SHORT"):
+        Signal(action=SignalAction.ENTER_SHORT)
+
+
+def test_open_short_is_marked_to_market_the_right_way_round() -> None:
+    df = bars([(100, 101, 99, 100), (100, 101, 99, 100), (100, 101, 94, 95), (95, 96, 94, 95)])
+    result = Backtester(frictionless()).run(df, ScriptedStrategy({1: SHORT}))
+    assert result.equity_curve[2].equity == pytest.approx(10_050.0)     # 10 units x $5
+
+
+def test_shorting_equals_buying_the_mirror_image() -> None:
+    """The strongest check there is: flip the prices and nothing may change.
+
+    If 200 - p rises by a dollar whenever p falls by one, a short on p and a
+    long on 200 - p are the same trade. So their results must be identical on
+    any price path, including the messy ones no hand-made example covers.
+    """
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    seen: dict[str, int] = {}
+    for _ in range(300):
+        close = 100 + np.cumsum(rng.normal(0, 3, 40))
+        open_ = np.r_[100.0, close[:-1]] + rng.normal(0, 0.5, 40)
+        high = np.maximum(open_, close) + rng.uniform(0, 3, 40)
+        low = np.minimum(open_, close) - rng.uniform(0, 3, 40)
+        if low.min() <= 30 or high.max() >= 170:
+            continue
+        rows = list(zip(open_, high, low, close, strict=True))
+        flipped = [(200 - o, 200 - lo, 200 - hi, 200 - c) for o, hi, lo, c in rows]
+        price = close[1]
+        short = Signal(
+            action=SignalAction.ENTER_SHORT, stop_price=price + 10, target_price=price - 20
+        )
+        long = Signal(
+            action=SignalAction.ENTER_LONG,
+            stop_price=200 - (price + 10), target_price=200 - (price - 20),
+        )
+        settings = frictionless(max_holding_bars=15, max_position_fraction=1.0,
+                                risk_per_trade_fraction=0.0001)
+        a = Backtester(settings).run(bars(rows), ScriptedStrategy({1: short})).trades
+        b = Backtester(settings).run(bars(flipped), ScriptedStrategy({1: long})).trades
+        assert len(a) == len(b)
+        if not a:
+            continue
+        assert a[0].exit_reason == b[0].exit_reason
+        assert a[0].bars_held == b[0].bars_held
+        assert a[0].r_multiple == pytest.approx(b[0].r_multiple)
+        seen[a[0].exit_reason] = seen.get(a[0].exit_reason, 0) + 1
+    # The property proves little if every path ended the same way.
+    assert min(seen.get(reason, 0) for reason in ("stop", "target", "time")) >= 10, seen
+

@@ -16,12 +16,14 @@ from sqlalchemy.orm import Session
 
 from alpha_engine.config import Parameters, get_parameters
 from alpha_engine.core.logging import get_logger
+from alpha_engine.core.side import Side
 from alpha_engine.market_data.ingestion import IngestionService
 from alpha_engine.notifications.policy import (
     record_watchlist_sent,
     should_send_watchlist,
 )
 from alpha_engine.notifications.telegram import (
+    ShortBook,
     TelegramNotifier,
     format_cycle_summary,
     format_position_event,
@@ -36,7 +38,7 @@ log = get_logger(__name__)
 
 
 class CycleSummary(BaseModel):
-    """What one full cycle did."""
+    """What one full cycle did. The plain counts are buys; shorts are apart."""
 
     ingested: bool
     regime: str
@@ -45,6 +47,8 @@ class CycleSummary(BaseModel):
     n_watchlist: int = 0
     n_paper_opened: int
     n_paper_closed: int
+    n_shorts_opened: int = 0
+    n_shorts_closed: int = 0
     ledger: dict[str, float] = Field(default_factory=dict)
     notified: bool = False
 
@@ -77,32 +81,54 @@ class Pipeline:
         generator = SignalGenerator(self._params)
         scan = ScoringEngine(self._params).scan(session)
         signals: list[TradeSignal] = generator.generate(session, scan)
+        buys = [s for s in signals if s.side is Side.LONG]
+        shorts = [s for s in signals if s.side is Side.SHORT]
+        # The watchlist is about buys that almost qualified, so an open short
+        # must not hide it.
         watchlist: list[TradeSignal] = generator.watchlist(
-            session, scan, n_signals=len(signals)
+            session, scan, n_signals=len(buys)
         )
 
         trader = PaperTrader(self._params)
         closed = trader.update(session)          # fill pending, manage open
         opened = trader.open_from_signals(session, signals)
-        ledger = trader.ledger_stats(session)
+        ledger = trader.ledger_stats(session, Side.LONG)
 
         # ---- decide what is worth saying ------------------------------
+        declined = dict(trader.last_skips)
+        short_symbols = {s.symbol for s in shorts}
+        opened_buys = [t for t in opened if t.side == Side.LONG.value]
+        closed_buys = [t for t in closed if t.side == Side.LONG.value]
+        short_book = self._short_book(
+            session, trader,
+            opened=len(opened) - len(opened_buys), closed=len(closed) - len(closed_buys),
+        )
+        idle = not shorts and not trader.live_positions(session, Side.SHORT)
+        if short_book and self._params.shorts.enabled and idle:
+            short_book.idle_reason = generator.why_no_shorts(session, scan)
         summary = format_cycle_summary(
-            scan.regime, len(scan.scores), len(signals),
-            len(opened), len(closed), ledger, len(watchlist),
-            skips=trader.last_skips,
-            open_marks=trader.open_position_marks(session),
+            scan.regime, len(scan.scores), len(buys),
+            len(opened_buys), len(closed_buys), ledger, len(watchlist),
+            skips=[(sym, why) for sym, why in trader.last_skips if sym not in short_symbols],
+            open_marks=trader.open_position_marks(session, Side.LONG),
+            no_buys="" if buys else generator.why_no_buys(scan),
+            shorts=short_book,
         )
         summary += self._price_warning(ingested, scan.regime.as_of)
         messages = [summary]
 
-        # Signals and position events are always newsworthy.
-        # A declined signal still gets a card — it is research output —
+        # Buys and position events are always newsworthy.
+        # A declined buy still gets a card — it is research output —
         # but the card must say no position was opened.
-        declined = dict(trader.last_skips)
         messages.extend(
-            format_signal(s, declined_reason=declined.get(s.symbol, ""))
-            for s in signals
+            format_signal(s, declined_reason=declined.get(s.symbol, "")) for s in buys
+        )
+        # The same few coins stay weakest for weeks, so a short is announced
+        # once, when it opens. Repeats and refusals are in the journal.
+        messages.extend(
+            format_signal(s, warning=self._params.shorts.warning)
+            for s in shorts
+            if s.symbol not in declined
         )
         messages.extend(format_position_event(t, session) for t in closed)
 
@@ -130,15 +156,35 @@ class Pipeline:
             ingested=ingested,
             regime=scan.regime.regime.value,
             n_scored=len(scan.scores),
-            n_signals=len(signals),
+            n_signals=len(buys),
             n_watchlist=len(watchlist),
-            n_paper_opened=len(opened),
-            n_paper_closed=len(closed),
+            n_paper_opened=len(opened_buys),
+            n_paper_closed=len(closed_buys),
+            n_shorts_opened=len(opened) - len(opened_buys),
+            n_shorts_closed=len(closed) - len(closed_buys),
             ledger=ledger,
             notified=sent > 0,
         )
         log.info("cycle done: %s", summary.model_dump())
         return summary
+
+    # ------------------------------------------------------------------
+    def _short_book(
+        self, session: Session, trader: PaperTrader, opened: int, closed: int
+    ) -> ShortBook | None:
+        """Figures for the short-selling test, or None when there is nothing.
+
+        Shown while the test is on, and afterwards for as long as a trade
+        from it is still on record: switching it off must not hide losses.
+        """
+        stats = trader.ledger_stats(session, Side.SHORT)
+        has_history = any(stats[key] for key in ("open", "pending", "closed"))
+        if not self._params.shorts.enabled and not has_history:
+            return None
+        return ShortBook(
+            opened=opened, closed=closed, stats=stats,
+            marks=trader.open_position_marks(session, Side.SHORT),
+        )
 
     # ------------------------------------------------------------------
     def _price_warning(self, ingested: bool, newest_bar: datetime) -> str:

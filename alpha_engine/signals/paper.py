@@ -12,6 +12,12 @@ Fidelity rules — identical to the backtest engine, on purpose:
 - If a bar touches both stop and target, the STOP is assumed hit first.
 - Stop and target are re-derived from the ACTUAL fill so the declared
   risk/reward geometry survives any gap between close and open.
+
+Shorts are kept in a SEPARATE book. They are an experiment, and an
+experiment must not change the record it is compared with. So shorts have
+their own position limit and their own statistics, they give way to buys
+when the two together would use too much capital, and a buy is never
+refused because of an open short on some other coin.
 """
 
 from __future__ import annotations
@@ -25,6 +31,19 @@ from sqlalchemy.orm import Session
 from alpha_engine.backtesting.data import load_bars
 from alpha_engine.config import Parameters, get_parameters
 from alpha_engine.core.logging import get_logger
+from alpha_engine.core.side import (
+    Side,
+    entry_fill,
+    exit_fill,
+    funding_cost,
+    geometry_ok,
+    gross_pnl,
+    risk_per_unit,
+    stop_hit,
+    stop_price,
+    target_hit,
+    target_price,
+)
 from alpha_engine.database.models import Asset, PaperTrade, SignalLog
 from alpha_engine.risk.concentration import check_concentration
 from alpha_engine.risk.sizing import portfolio_capacity
@@ -43,27 +62,31 @@ class PaperTrader:
         costs = self._params.backtest
         self._fee = costs.fee_bps_per_side / 10_000.0
         self._slip = costs.slippage_bps / 10_000.0
+        self._funding = costs.short_funding_bps_per_day
 
     # ------------------------------------------------------------------
-    def open_positions(self, session: Session) -> list[PaperTrade]:
+    # Every reader below takes an optional ``side``; None means both books.
+
+    @staticmethod
+    def _with_status(
+        session: Session, statuses: tuple[str, ...], side: Side | None
+    ) -> list[PaperTrade]:
+        query = select(PaperTrade).where(PaperTrade.status.in_(statuses))
+        if side is not None:
+            query = query.where(PaperTrade.side == side.value)
+        return list(session.scalars(query))
+
+    def open_positions(self, session: Session, side: Side | None = None) -> list[PaperTrade]:
         """Filled positions currently being managed."""
-        return list(
-            session.scalars(select(PaperTrade).where(PaperTrade.status == "open"))
-        )
+        return self._with_status(session, ("open",), side)
 
-    def pending_positions(self, session: Session) -> list[PaperTrade]:
+    def pending_positions(self, session: Session, side: Side | None = None) -> list[PaperTrade]:
         """Signals awaiting their next-open fill."""
-        return list(
-            session.scalars(select(PaperTrade).where(PaperTrade.status == "pending"))
-        )
+        return self._with_status(session, ("pending",), side)
 
-    def live_positions(self, session: Session) -> list[PaperTrade]:
+    def live_positions(self, session: Session, side: Side | None = None) -> list[PaperTrade]:
         """Everything committed but not yet realized (pending + open)."""
-        return list(
-            session.scalars(
-                select(PaperTrade).where(PaperTrade.status.in_(("pending", "open")))
-            )
-        )
+        return self._with_status(session, ("pending", "open"), side)
 
     # ------------------------------------------------------------------
     def open_from_signals(
@@ -81,9 +104,14 @@ class PaperTrader:
         # opened: 0" reads like a defect when it is a risk control doing
         # its job, so the reason is captured rather than only logged.
         self.last_skips: list[tuple[str, str]] = []
-        current = self.live_positions(session)
-        live_symbols = {session.get(Asset, t.asset_id).symbol for t in current}
-        exposure = sum(t.size_usd for t in current)
+        held: dict[Side, set[str]] = {}
+        count: dict[Side, int] = {}
+        exposure: dict[Side, float] = {}
+        for side in Side:
+            book = self.live_positions(session, side)
+            held[side] = {session.get(Asset, t.asset_id).symbol for t in book}
+            count[side] = len(book)
+            exposure[side] = sum(t.size_usd for t in book)
 
         for signal in signals:
             if not signal.actionable:
@@ -91,13 +119,17 @@ class PaperTrader:
                 # as well as at the call site: a non-actionable idea must
                 # never reach the ledger by any path.
                 continue
-            if signal.symbol in live_symbols:
+            side = signal.side
+            if any(signal.symbol in symbols for symbols in held.values()):
                 log.info("%s: position already live, signal skipped", signal.symbol)
                 self.last_skips.append((signal.symbol, "already live"))
                 self._log_signal(session, signal, taken=False, reason="already live")
                 continue
+            # A buy looks only at the buy book. A short must also leave room
+            # for the buys, so it counts the money both books are using.
+            in_use = exposure[side] if side is Side.LONG else sum(exposure.values())
             allowed, reason = portfolio_capacity(
-                len(current) + len(opened), exposure, risk.paper_capital_usd, risk
+                count[side], in_use, risk.paper_capital_usd, risk
             )
             if not allowed:
                 log.info("%s: %s — signal skipped", signal.symbol, reason)
@@ -110,8 +142,11 @@ class PaperTrader:
                 continue
 
             # Portfolio-level risk: would this duplicate an existing bet?
+            # Compared within its own book, where every position gains and
+            # loses in the same direction and a high correlation really does
+            # mean "the same bet twice".
             diversifying, why = self._check_concentration(
-                session, signal.symbol, live_symbols
+                session, signal.symbol, held[side]
             )
             if not diversifying:
                 log.info("%s: %s — signal skipped", signal.symbol, why)
@@ -122,6 +157,7 @@ class PaperTrader:
                 log.info("%s: %s", signal.symbol, why)
             trade = PaperTrade(
                 asset_id=asset.id,
+                side=side.value,
                 status="pending",
                 opened_at=signal.created_at,
                 signal_price=signal.entry_price,
@@ -141,8 +177,9 @@ class PaperTrader:
             # Admit this position to the book BEFORE judging the next
             # signal, so the concentration and exposure gates see trades
             # opened earlier in this same cycle.
-            exposure += trade.size_usd
-            live_symbols.add(signal.symbol)
+            count[side] += 1
+            exposure[side] += trade.size_usd
+            held[side].add(signal.symbol)
 
         session.commit()
         if opened:
@@ -227,15 +264,18 @@ class PaperTrader:
         if after.empty:
             return False  # next bar has not printed yet; stay pending
 
+        side = Side(trade.side)
         bar = after.iloc[0]
-        fill = float(bar["open"]) * (1 + self._slip)
+        fill = entry_fill(side, float(bar["open"]), self._slip)
         if fill <= 0:
             return False
 
         # Preserve declared geometry relative to the achieved fill.
-        risk_per_unit = trade.signal_price - trade.stop_price
-        reward_per_unit = trade.target_price - trade.signal_price
-        if risk_per_unit <= 0:
+        risk = risk_per_unit(side, trade.signal_price, trade.stop_price)
+        reward = gross_pnl(side, trade.signal_price, trade.target_price, 1.0)
+        stop = stop_price(side, fill, risk)
+        target = target_price(side, fill, reward)
+        if risk <= 0 or not geometry_ok(side, fill, stop, target):
             # Administrative rejection, not a trading outcome. Marked
             # "invalid" (not "closed") so performance statistics exclude
             # it — counting a non-event as a losing trade would depress
@@ -249,16 +289,16 @@ class PaperTrader:
         quantity = trade.size_usd / fill
         trade.entry_price = fill
         trade.quantity = quantity
-        trade.stop_price = fill - risk_per_unit
-        trade.target_price = fill + reward_per_unit
+        trade.stop_price = stop
+        trade.target_price = target
         trade.fees_usd = quantity * fill * self._fee
         trade.status = "open"
         trade.bars_held = 0
 
         gap_pct = (fill / trade.signal_price - 1) * 100
         log.info(
-            "%s filled at %.6f (signal %.6f, gap %+.2f%%, entry fee $%.2f)",
-            symbol, fill, trade.signal_price, gap_pct, trade.fees_usd,
+            "%s %s filled at %.6f (signal %.6f, gap %+.2f%%, entry fee $%.2f)",
+            symbol, side.value, fill, trade.signal_price, gap_pct, trade.fees_usd,
         )
         return True
 
@@ -266,10 +306,10 @@ class PaperTrader:
     def _manage(self, trade: PaperTrade, df: pd.DataFrame) -> bool:
         """Walk bars after entry; close on stop, target, or time. """
         max_hold = self._params.risk.max_holding_bars
-        fill_ts = _aware(trade.opened_at)
+        side = Side(trade.side)
         # Bars strictly after the signal; the first of them is the fill bar,
         # which is also eligible to stop us out on the same bar.
-        after = df[df["ts"] > fill_ts]
+        after = df[df["ts"] > _aware(trade.opened_at)]
         if after.empty:
             return False
 
@@ -278,9 +318,10 @@ class PaperTrader:
             bars_held += 1
             exit_price: float | None = None
             reason = ""
-            if float(bar["low"]) <= trade.stop_price:
+            low, high = float(bar["low"]), float(bar["high"])
+            if stop_hit(side, low, high, trade.stop_price):
                 exit_price, reason = trade.stop_price, "stop"
-            elif float(bar["high"]) >= trade.target_price:
+            elif target_hit(side, low, high, trade.target_price):
                 exit_price, reason = trade.target_price, "target"
             elif bars_held >= max_hold:
                 exit_price, reason = float(bar["close"]), "time"
@@ -301,22 +342,34 @@ class PaperTrader:
         reason: str,
         bars_held: int,
     ) -> None:
-        """Realize a position net of exit slippage and both-side fees."""
-        fill = exit_price * (1 - self._slip)
-        exit_fee = trade.quantity * fill * self._fee
-        gross = (fill - trade.entry_price) * trade.quantity
+        """Realize a position net of slippage, both-side fees and funding."""
+        side = Side(trade.side)
+        fill = exit_fill(side, exit_price, self._slip)
+        exit_costs = trade.quantity * fill * self._fee + self._funding_so_far(trade, ts)
+        gross = gross_pnl(side, trade.entry_price, fill, trade.quantity)
 
         trade.status = "closed"
         trade.closed_at = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
         trade.exit_price = fill
         trade.exit_reason = reason
         trade.bars_held = bars_held
-        trade.fees_usd = (trade.fees_usd or 0.0) + exit_fee
+        trade.fees_usd = (trade.fees_usd or 0.0) + exit_costs
         trade.pnl_usd = gross - trade.fees_usd
 
+    def _funding_so_far(self, trade: PaperTrade, until: datetime) -> float:
+        """Cost of holding a short up to ``until``; zero for a buy."""
+        return funding_cost(
+            Side(trade.side), trade.quantity * trade.entry_price,
+            _aware(trade.opened_at), _aware(until), self._funding,
+        )
+
     # ------------------------------------------------------------------
-    def ledger_stats(self, session: Session) -> dict[str, float]:
+    def ledger_stats(self, session: Session, side: Side | None = None) -> dict[str, float]:
         """Aggregate ledger performance — realized AND unrealized.
+
+        ``side`` limits it to one book. The two are reported apart, because
+        an average of a tested buy rule and an experimental short rule would
+        describe neither.
 
         Reporting realized profit alone is structurally flattering, and
         the bias is not small. Winners leave the book when they touch
@@ -330,16 +383,14 @@ class PaperTrader:
         stale as the most recent ingestion — acceptable for a paper
         ledger, and stated rather than hidden.
         """
-        rows = list(
-            session.scalars(select(PaperTrade).where(PaperTrade.status == "closed"))
-        )
+        rows = self._with_status(session, ("closed",), side)
         # Only "closed" counts as a trading outcome; "expired" and
         # "invalid" are administrative and excluded by that filter.
-        open_rows = self.open_positions(session)
+        open_rows = self.open_positions(session, side)
         stats: dict[str, float] = {
             "closed": float(len(rows)),
             "open": float(len(open_rows)),
-            "pending": float(len(self.pending_positions(session))),
+            "pending": float(len(self.pending_positions(session, side))),
             "total_pnl_usd": 0.0,
             "total_fees_usd": 0.0,
             "win_rate": 0.0,
@@ -359,7 +410,7 @@ class PaperTrader:
                 sum(1 for t in rows if not (t.fees_usd or 0.0))
             )
 
-        unrealized, marked = self._mark_to_market(session, open_rows)
+        unrealized, marked = self._mark_to_market(session, open_rows, side)
         stats["unrealized_pnl_usd"] = unrealized
         stats["marked_positions"] = float(marked)
         stats["net_pnl_usd"] = stats["total_pnl_usd"] + unrealized
@@ -380,6 +431,7 @@ class PaperTrader:
             session.add(SignalLog(
                 ts=signal.created_at,
                 symbol=signal.symbol,
+                side=signal.side.value,
                 actionable=signal.actionable,
                 taken=taken,
                 decline_reason=reason,
@@ -399,7 +451,9 @@ class PaperTrader:
             log.warning("could not journal signal for %s", signal.symbol)
 
     # ------------------------------------------------------------------
-    def open_position_marks(self, session: Session) -> list[tuple[str, float]]:
+    def open_position_marks(
+        self, session: Session, side: Side | None = None
+    ) -> list[tuple[str, float]]:
         """Per-position unrealized P&L, newest first.
 
         The summary said "2 open" and never named them, which left the
@@ -409,7 +463,7 @@ class PaperTrader:
         """
         marks: list[tuple[str, float]] = []
         tf = self._params.scoring.timeframe
-        for trade in self.open_positions(session):
+        for trade in self.open_positions(session, side):
             asset = session.get(Asset, trade.asset_id)
             if asset is None or not trade.quantity or not trade.entry_price:
                 continue
@@ -421,15 +475,17 @@ class PaperTrader:
                 continue
             mark = float(df["close"].iloc[-1])
             # The exit fee is charged against the mark: a position closed
-            # here would pay it, so excluding it flatters every holding.
-            exit_fee = trade.quantity * mark * self._fee
-            marks.append(
-                (asset.symbol, (mark - trade.entry_price) * trade.quantity - exit_fee)
+            # here would pay it, so excluding it flatters every holding. A
+            # short would also owe the funding it has run up so far.
+            exit_costs = trade.quantity * mark * self._fee + self._funding_so_far(
+                trade, df["ts"].iloc[-1]
             )
+            gross = gross_pnl(Side(trade.side), trade.entry_price, mark, trade.quantity)
+            marks.append((asset.symbol, gross - exit_costs))
         return marks
 
     def _mark_to_market(
-        self, session: Session, open_rows: list[PaperTrade]
+        self, session: Session, open_rows: list[PaperTrade], side: Side | None
     ) -> tuple[float, int]:
         """Total unrealized P&L and how many positions could be priced.
 
@@ -439,7 +495,7 @@ class PaperTrader:
         """
         if not open_rows:
             return 0.0, 0
-        marks = self.open_position_marks(session)
+        marks = self.open_position_marks(session, side)
         return sum(pnl for _, pnl in marks), len(marks)
 
 def _aware(dt: datetime) -> datetime:

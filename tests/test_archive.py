@@ -84,6 +84,39 @@ def test_what_comes_back_equals_what_went_out(session, tmp_path) -> None:
         assert _values(other) == _values(session)
 
 
+def test_a_short_comes_back_as_a_short(session, tmp_path) -> None:
+    asset = upsert_asset(session, symbol="AAA", name="AAA")
+    session.add_all([_trade(asset.id), _trade(asset.id, side="short", stop_price=105.0)])
+    session.commit()
+    path = tmp_path / "record.csv"
+    export_trades(session, path)
+    with _fresh_factory()() as other:
+        restore_trades(other, path)
+        assert [t.side for t in other.scalars(select(PaperTrade).order_by(PaperTrade.id))] == [
+            "long", "short",
+        ]
+
+
+def test_a_backup_made_before_shorts_existed_still_restores_as_buys(session, tmp_path) -> None:
+    """Copies already sitting in the Telegram chat have no ``side`` column."""
+    asset = upsert_asset(session, symbol="AAA", name="AAA")
+    session.add(_trade(asset.id))
+    session.commit()
+    path = tmp_path / "record.csv"
+    export_trades(session, path)
+    rows = list(csv.DictReader(path.open(encoding="utf-8")))
+    old_columns = [c for c in TRADE_COLUMNS if c != "side"]
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, old_columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+    with _fresh_factory()() as other:
+        assert restore_trades(other, path) == 1
+        assert _values(other) == _values(session)
+        assert other.scalars(select(PaperTrade)).one().side == "long"
+
+
 def test_an_empty_ledger_round_trips(session, tmp_path) -> None:
     path = tmp_path / "record.csv"
     assert export_trades(session, path) == 0
@@ -110,6 +143,7 @@ def test_restore_refuses_a_ledger_that_already_has_trades(session, tmp_path) -> 
 @pytest.mark.parametrize(("column", "bad", "message"), [
     ("status", "maybe", "line 3: unknown status"),
     ("symbol", "", "line 3: missing symbol"),
+    ("side", "up", "line 3: unknown side"),
     ("entry_price", "abc", "could not convert"),
 ])
 def test_one_broken_row_restores_nothing(session, tmp_path, column, bad, message) -> None:

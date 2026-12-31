@@ -5,12 +5,14 @@ simulated on historical data (audit finding C-1). The MA-cross baseline
 was the only thing the backtester could run, which meant the engine was
 validated but the model was not.
 
-This strategy reproduces the live logic exactly:
+This strategy reproduces the live logic exactly, because both sides call
+:mod:`alpha_engine.signals.rules`:
 
-    enter when   rank ≤ top_n
-                 AND composite ≥ min_composite[regime on that date]
-    stop         entry - stop_atr_mult * ATR(atr_period)
-    target       entry + target_risk_reward * (entry - stop)
+    long    the best top_n coins, composite ≥ signals.min_composite[regime]
+            stop below entry, target above
+    short   the best top_n coins to short among those that trade enough,
+            short score ≥ shorts.min_score[regime]
+            stop above entry, target below
 
 Scores and regime labels are supplied as point-in-time series from
 :mod:`alpha_engine.research.panel`, so no future information enters. The
@@ -24,7 +26,9 @@ import pandas as pd
 
 from alpha_engine.backtesting.schemas import Signal, SignalAction
 from alpha_engine.backtesting.strategy import Strategy, atr, is_usable_atr
-from alpha_engine.config.settings import SignalParams
+from alpha_engine.config import Parameters
+from alpha_engine.core.side import Side
+from alpha_engine.signals.rules import entry_rule, trade_levels
 
 
 class CompositeScoreStrategy(Strategy):
@@ -37,18 +41,22 @@ class CompositeScoreStrategy(Strategy):
         scores: pd.Series,
         ranks: pd.Series,
         regime: pd.Series,
-        params: SignalParams,
+        params: Parameters,
+        side: Side = Side.LONG,
     ) -> None:
         """Args:
-        scores: Composite score indexed by bar timestamp, for THIS asset.
-        ranks: Cross-sectional rank on each date, for THIS asset.
+        scores: Score for ``side``, indexed by bar timestamp, for THIS asset.
+        ranks: Cross-sectional rank on each date, for THIS asset, where 1
+            is the best candidate for ``side``.
         regime: Regime label per date (shared across assets).
-        params: Live signal parameters — the same object production uses.
+        params: Live parameters — the same object production uses.
+        side: Which direction to trade.
         """
         self._scores = scores
         self._ranks = ranks
         self._regime = regime
-        self._p = params
+        self._geometry = params.signals
+        self._rule = entry_rule(params, side)
 
     def on_bar(self, history: pd.DataFrame, in_position: bool) -> Signal | None:
         if in_position:
@@ -60,24 +68,26 @@ class CompositeScoreStrategy(Strategy):
         regime = self._regime.get(ts)
         if score is None or pd.isna(score) or regime is None:
             return None
-        if rank is None or pd.isna(rank) or rank > self._p.top_n:
+        if rank is None or pd.isna(rank) or rank > self._rule.top_n:
             return None
-
-        threshold = self._p.min_composite.get(str(regime))
-        if threshold is None or score < threshold:
+        if not self._rule.allows(float(score), str(regime)):
             return None
 
         price = float(history["close"].iloc[-1])
-        bar_atr = atr(history, self._p.atr_period)
+        bar_atr = atr(history, self._geometry.atr_period)
         if not is_usable_atr(bar_atr):
             return None
-        stop = price - self._p.stop_atr_mult * bar_atr
-        if stop <= 0:
+        side = self._rule.side
+        levels = trade_levels(
+            side, price, bar_atr,
+            self._geometry.stop_atr_mult, self._geometry.target_risk_reward,
+        )
+        if levels is None:
             return None
-        target = price + self._p.target_risk_reward * (price - stop)
+        stop, target = levels
 
         return Signal(
-            action=SignalAction.ENTER_LONG,
+            action=SignalAction.ENTER_LONG if side is Side.LONG else SignalAction.ENTER_SHORT,
             stop_price=stop,
             target_price=target,
             reason=f"composite {score:.0f} rank {rank:.0f} in {regime}",

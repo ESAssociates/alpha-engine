@@ -7,12 +7,23 @@ from enum import Enum
 
 from pydantic import BaseModel, Field, model_validator
 
+from alpha_engine.core.side import Side, risk_per_unit
+
 
 class SignalAction(str, Enum):
     """What a strategy asks the engine to do."""
 
     ENTER_LONG = "enter_long"
+    ENTER_SHORT = "enter_short"
     EXIT = "exit"
+
+    @property
+    def side(self) -> Side | None:
+        """Direction of an entry; None for an exit."""
+        return {
+            SignalAction.ENTER_LONG: Side.LONG,
+            SignalAction.ENTER_SHORT: Side.SHORT,
+        }.get(self)
 
 
 class Signal(BaseModel):
@@ -29,8 +40,8 @@ class Signal(BaseModel):
 
     @model_validator(mode="after")
     def _entries_need_stop(self) -> Signal:
-        if self.action is SignalAction.ENTER_LONG and self.stop_price is None:
-            raise ValueError("ENTER_LONG signals must define stop_price")
+        if self.action.side is not None and self.stop_price is None:
+            raise ValueError(f"{self.action.name} signals must define stop_price")
         return self
 
 
@@ -42,12 +53,13 @@ class TradeRecord(BaseModel):
     entry_price: float
     exit_price: float
     quantity: float
-    pnl_usd: float          # net of fees and slippage
-    fees_usd: float
+    pnl_usd: float          # net of fees, slippage and funding
+    fees_usd: float         # trading fees plus any funding paid on a short
     bars_held: int
     exit_reason: str        # "stop" | "target" | "signal" | "time" | "end_of_data"
     stop_price: float
     target_price: float | None = None
+    side: Side = Side.LONG
 
     @property
     def is_winner(self) -> bool:
@@ -56,7 +68,7 @@ class TradeRecord(BaseModel):
     @property
     def r_multiple(self) -> float:
         """PnL expressed in units of initial risk (entry -> stop distance)."""
-        risk = (self.entry_price - self.stop_price) * self.quantity
+        risk = risk_per_unit(self.side, self.entry_price, self.stop_price) * self.quantity
         return self.pnl_usd / risk if risk > 0 else 0.0
 
 

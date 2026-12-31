@@ -14,6 +14,7 @@ from html import escape
 from sqlalchemy.orm import Session
 
 from alpha_engine.core.display import format_price
+from alpha_engine.core.side import Side
 from alpha_engine.reporting.performance import LedgerPerformance, compute_performance
 from alpha_engine.scoring.schemas import ScanResult
 from alpha_engine.signals.schemas import TradeSignal
@@ -36,6 +37,7 @@ margin:.25rem .4rem .25rem 0;min-width:110px}
 .card{border:1px solid #e0e0e0;border-left:4px solid #0a7d38;border-radius:0;
 padding:.6rem .8rem;margin:.5rem 0;background:#fafafa}
 .card.watch{border-left-color:#8a6d00}
+.card.short{border-left-color:#b3261e}
 .note{background:#fff8e1;border:1px solid #ffe082;padding:.6rem .8rem;
 border-radius:6px;margin:.8rem 0;font-size:.87rem}
 footer{margin-top:2.5rem;padding-top:1rem;border-top:1px solid #eee;
@@ -48,12 +50,12 @@ def _kpi(label: str, value: str, cls: str = "") -> str:
 
 
 def _signal_card(s: TradeSignal) -> str:
-    cls = "card" if s.actionable else "card watch"
-    title = (
-        f"{escape(s.symbol)} — LONG (confidence {s.confidence:.0%})"
-        if s.actionable
-        else f"{escape(s.symbol)} — WATCHLIST, not actionable"
-    )
+    if s.side is Side.SHORT:
+        cls, title = "card short", f"{escape(s.symbol)} — SHORT, paper test only"
+    elif s.actionable:
+        cls, title = "card", f"{escape(s.symbol)} — LONG (confidence {s.confidence:.0%})"
+    else:
+        cls, title = "card watch", f"{escape(s.symbol)} — WATCHLIST, not actionable"
     reasons = "".join(f"<li>{escape(r)}</li>" for r in s.reasoning)
     return f"""<div class="{cls}"><strong>{title}</strong>
 <table><tr><th>entry</th><th>stop</th><th>target</th><th>R:R</th><th>size</th><th>hold</th></tr>
@@ -157,9 +159,12 @@ def render_report(
     watchlist: list[TradeSignal] | None = None,
     starting_capital: float = 10_000.0,
     top: int = 30,
+    short_warning: str = "",
 ) -> str:
     """Render the full research report as a standalone HTML document."""
-    signals = signals or []
+    all_signals = signals or []
+    signals = [s for s in all_signals if s.side is Side.LONG]
+    shorts = [s for s in all_signals if s.side is Side.SHORT]
     watchlist = watchlist or []
     perf = compute_performance(session, starting_capital)
     regime_cls = scan.regime.regime.value
@@ -182,6 +187,17 @@ def render_report(
             "so the buy list is ready if conditions change, and so the gate can "
             "later be judged against what it declined.</p>"
             + "".join(_signal_card(w) for w in watchlist)
+        )
+
+    # --- the short-selling test -----------------------------------------
+    short_perf = compute_performance(session, starting_capital, Side.SHORT)
+    shorts_html = ""
+    if shorts or short_perf.n_closed or short_perf.n_open or short_perf.n_pending:
+        shorts_html = (
+            "<h2>Short selling — paper test only</h2>"
+            f'<div class="note">{escape(short_warning)}</div>'
+            + "".join(_signal_card(s) for s in shorts)
+            + _performance_section(short_perf)
         )
 
     # --- scoreboard -----------------------------------------------------
@@ -225,8 +241,9 @@ below. Most alts are high-beta expressions of Bitcoin, so this gates every signa
 {signal_html}
 {watch_html}
 
-<h2>Paper-trading performance</h2>
+<h2>Paper-trading performance — buys</h2>
 {_performance_section(perf)}
+{shorts_html}
 
 <h2>Scoreboard — top {top} of {len(scan.scores)} scored</h2>
 <table><tr><th>symbol</th><th>rank</th><th>composite</th>{factor_headers}</tr>

@@ -12,11 +12,13 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from pydantic import BaseModel, Field
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from alpha_engine.config import get_settings
 from alpha_engine.core.display import format_price
 from alpha_engine.core.logging import get_logger
+from alpha_engine.core.side import Side, risk_per_unit
 from alpha_engine.notifications.policy import heartbeat_line
 from alpha_engine.scoring.schemas import RegimeState
 from alpha_engine.signals.schemas import TradeSignal
@@ -31,14 +33,20 @@ _MAX_CAPTION = 1024  # Telegram's own limit for a file caption
 # ---------------------------------------------------------------- formatting
 
 
-def format_signal(signal: TradeSignal, declined_reason: str = "") -> str:
+def format_signal(signal: TradeSignal, declined_reason: str = "", warning: str = "") -> str:
     """One trade card as plain text (actionable or watchlist).
 
     ``declined_reason`` marks a signal that QUALIFIED but was not taken.
     Without it the card is indistinguishable from a position that was
     actually opened: same entry, same stop, same target, same size — and
     a reader has no way to tell a trade from a hypothetical.
+
+    ``warning`` is printed at the top of a short card. A short looks like
+    any other trade in the chat, and copying one with borrowed money can
+    lose more than the stop suggests, so the card says what it is first.
     """
+    if signal.side is Side.SHORT:
+        return _format_short(signal, declined_reason, warning)
     if not signal.actionable:
         header = f"[WATCHLIST] {signal.symbol} — not actionable this regime"
     elif declined_reason:
@@ -63,19 +71,42 @@ def format_signal(signal: TradeSignal, declined_reason: str = "") -> str:
     return "\n".join(lines)
 
 
+def _format_short(signal: TradeSignal, declined_reason: str, warning: str) -> str:
+    """A short card. Says in words which way each price is."""
+    status = f"NOT OPENED: {declined_reason}" if declined_reason else ""
+    lines = [
+        f"PAPER TEST — SHORT {signal.symbol}",
+        warning,
+        "A short earns if the price falls and loses if it rises.",
+        f"entry   {format_price(signal.entry_price)}",
+        f"stop    {format_price(signal.stop_price)}  (above entry: the loss is taken here)",
+        f"target  {format_price(signal.target_price)}  (below entry: the profit is taken "
+        f"here, R:R {signal.risk_reward:.1f})",
+        f"size    ${signal.position_size_usd:,.0f} ({signal.position_fraction:.0%} of paper capital)",
+        f"hold    ~{signal.expected_holding_bars} bars",
+        "why:",
+        *[f"  - {r}" for r in signal.reasoning],
+        status,
+        "Research signal, not financial advice.",
+    ]
+    return "\n".join(line for line in lines if line)
+
+
 def format_position_event(trade, session) -> str:
     """A closed paper position — always newsworthy, never suppressed."""
     from alpha_engine.database.models import Asset
 
     asset = session.get(Asset, trade.asset_id)
     symbol = asset.symbol if asset else "?"
+    side = Side(trade.side or Side.LONG.value)
+    label = f"{symbol} short (paper test)" if side is Side.SHORT else symbol
     pnl = trade.pnl_usd or 0.0
-    risk = (trade.entry_price - trade.stop_price) * (trade.quantity or 0.0)
+    risk = risk_per_unit(side, trade.entry_price, trade.stop_price) * (trade.quantity or 0.0)
     r_mult = pnl / risk if risk > 0 else 0.0
     verdict = "WIN" if pnl > 0 else "LOSS"
     return "\n".join(
         [
-            f"CLOSED {symbol} — {verdict} ({trade.exit_reason})",
+            f"CLOSED {label} — {verdict} ({trade.exit_reason})",
             f"entry  {format_price(trade.entry_price)}",
             f"exit   {format_price(trade.exit_price)}",
             f"pnl    ${pnl:,.2f}  ({r_mult:+.2f}R)",
@@ -96,8 +127,14 @@ def format_cycle_summary(
     n_watchlist: int = 0,
     skips: list[tuple[str, str]] | None = None,
     open_marks: list[tuple[str, float]] | None = None,
+    no_buys: str = "",
+    shorts: ShortBook | None = None,
 ) -> str:
-    """Header message summarizing one full cycle."""
+    """Header message summarizing one full cycle.
+
+    Every number up to the ledger line describes the BUY book only. Shorts
+    get their own line, so neither record can hide behind the other.
+    """
     watch = f" | watchlist: {n_watchlist}" if n_watchlist else ""
     pending = ledger.get("pending", 0)
     pending_txt = f", {pending:.0f} pending fill" if pending else ""
@@ -143,20 +180,57 @@ def format_cycle_summary(
         more = f" +{len(skips) - 3} more" if len(skips) > 3 else ""
         skip_txt = f"\nnot opened: {detail}{more}"
 
+    why_txt = f"\nNOT BUYING: {no_buys}" if no_buys else ""
+    shorts_txt = f"\n{format_short_book(shorts)}" if shorts is not None else ""
+
     return "\n".join(
         [
             "Alpha Engine cycle complete",
             heartbeat_line(),
-            f"regime: {regime.description}",
+            f"regime: {regime.description}{why_txt}",
             f"scored: {n_scored} assets | signals: {n_signals}{watch} | "
             f"paper opened: {n_opened} | closed: {n_closed}",
             f"ledger: {ledger.get('open', 0):.0f} open{pending_txt}, "
             f"{closed:.0f} closed, "
             f"win rate {ledger.get('win_rate', 0):.0%}, "
             f"realized ${realized:,.2f} "
-            f"(after ${fees:,.2f} costs){caveat}{mark_txt}{holdings_txt}{stale}{skip_txt}",
+            f"(after ${fees:,.2f} costs){caveat}{mark_txt}{holdings_txt}{stale}{skip_txt}"
+            f"{shorts_txt}",
         ]
     )
+
+
+class ShortBook(BaseModel):
+    """What the short-selling test did this cycle, and where it stands."""
+
+    opened: int = 0
+    closed: int = 0
+    stats: dict[str, float] = Field(default_factory=dict)
+    marks: list[tuple[str, float]] = Field(default_factory=list)
+    idle_reason: str = ""
+    """Why nothing is being shorted, when nothing is."""
+
+
+def format_short_book(book: ShortBook) -> str:
+    """One line for the short-selling test, kept apart from the buys."""
+    s = book.stats
+    parts = [f"{s.get('open', 0):.0f} open"]
+    if s.get("pending", 0):
+        parts.append(f"{s['pending']:.0f} waiting to start")
+    parts.append(f"{s.get('closed', 0):.0f} closed")
+    if s.get("closed", 0):
+        parts.append(f"win rate {s.get('win_rate', 0):.0%}")
+        parts.append(f"realized ${s.get('total_pnl_usd', 0):,.2f}")
+    if s.get("marked_positions", 0):
+        parts.append(f"open ones now ${s.get('unrealized_pnl_usd', 0):,.2f}")
+    text = "shorts (paper test only): " + ", ".join(parts)
+    if book.opened or book.closed:
+        text += f"\nthis time: {book.opened} opened, {book.closed} closed"
+    if book.idle_reason:
+        text += f"\nNOT SHORTING: {book.idle_reason}"
+    if book.marks:
+        text += "\nshort on: " + ", ".join(f"{sym} {pnl:+,.2f}" for sym, pnl in book.marks)
+    return text
 
 
 # ---------------------------------------------------------------- sending

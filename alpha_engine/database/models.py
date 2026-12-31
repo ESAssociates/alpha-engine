@@ -128,6 +128,9 @@ class PaperTrade(Base):
     # expired -> never filled within max_pending_hours; excluded from stats
     # invalid -> broken geometry at fill time; excluded from stats
     status: Mapped[str] = mapped_column(String(8), default="pending")
+    #: "long" or "short". The database default matters: every trade made
+    #: before shorts existed was a long, and must stay one after an upgrade.
+    side: Mapped[str] = mapped_column(String(8), default="long", server_default="long")
 
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     #: Price at the moment the signal formed (a bar CLOSE). Kept for
@@ -135,7 +138,7 @@ class PaperTrade(Base):
     signal_price: Mapped[float] = mapped_column(Float, default=0.0)
     #: Actual fill price including slippage. Zero while pending.
     entry_price: Mapped[float] = mapped_column(Float)
-    #: Round-trip costs charged to this trade.
+    #: Round-trip costs charged to this trade, plus funding for a short.
     fees_usd: Mapped[float] = mapped_column(Float, default=0.0)
     stop_price: Mapped[float] = mapped_column(Float)
     target_price: Mapped[float] = mapped_column(Float)
@@ -211,6 +214,7 @@ class SignalLog(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     symbol: Mapped[str] = mapped_column(String(32))
+    side: Mapped[str] = mapped_column(String(8), default="long", server_default="long")
     #: False for watchlist entries — analysis, never candidates to trade.
     actionable: Mapped[bool] = mapped_column(Boolean, default=True)
     #: True if a paper position was opened from this signal.

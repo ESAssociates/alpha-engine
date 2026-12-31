@@ -13,16 +13,31 @@ whether a disappointing result came from the signal or from the sizing.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pandas as pd
 from pydantic import BaseModel, Field
 
 from alpha_engine.backtesting.engine import Backtester
 from alpha_engine.config import Parameters
 from alpha_engine.core.logging import get_logger
+from alpha_engine.core.side import Side
 from alpha_engine.research.composite_strategy import CompositeScoreStrategy
-from alpha_engine.research.panel import ScorePanel
+from alpha_engine.research.panel import ScorePanel, short_scores, tradeable_mask
 
 log = get_logger(__name__)
+
+
+class PooledTrade(BaseModel):
+    """One simulated trade, kept so results can be checked by date and coin."""
+
+    symbol: str
+    entry_ts: datetime
+    exit_ts: datetime
+    r_multiple: float
+    bars_held: int
+    exit_reason: str
+    regime: str
 
 
 class PooledResult(BaseModel):
@@ -37,6 +52,7 @@ class PooledResult(BaseModel):
     total_fees_usd: float = 0.0
     exit_reasons: dict[str, int] = Field(default_factory=dict)
     by_regime: dict[str, dict[str, float]] = Field(default_factory=dict)
+    trades: list[PooledTrade] = Field(default_factory=list)
 
     @property
     def sample_is_meaningful(self) -> bool:
@@ -48,6 +64,8 @@ def run_composite_backtest(
     params: Parameters,
     start: pd.Timestamp | None = None,
     end: pd.Timestamp | None = None,
+    side: Side = Side.LONG,
+    scores: pd.DataFrame | None = None,
 ) -> PooledResult:
     """Simulate the composite entry rules across the whole panel.
 
@@ -55,7 +73,19 @@ def run_composite_backtest(
         panel: Point-in-time scores, ranks, prices, regimes.
         params: Full configuration (costs come from ``backtest``).
         start / end: Optional date bounds, used by walk-forward folds.
+        side: Buy strong coins, or short weak ones.
+        scores: Replaces the short scores, for controls. High is always
+            "a better candidate". Shorts only; buys read the panel.
     """
+    # Rank 1 is always "the best candidate for this side".
+    if side is Side.LONG:
+        side_scores, ranks = panel.composite, panel.rank
+    else:
+        side_scores = short_scores(panel, params) if scores is None else scores
+        # Thin coins are removed before ranking, as the live rule does, so
+        # they cannot take a place from a coin that could be traded.
+        side_scores = side_scores.where(tradeable_mask(panel, params))
+        ranks = side_scores.rank(axis=1, ascending=False, method="min")
     engine = Backtester(params.backtest)
     r_multiples: list[float] = []
     pnls: list[float] = []
@@ -63,6 +93,7 @@ def run_composite_backtest(
     fees = 0.0
     reasons: dict[str, int] = {}
     regime_buckets: dict[str, list[float]] = {}
+    pooled: list[PooledTrade] = []
     assets_traded = 0
 
     # The regime that governed each decision, shifted forward so it can
@@ -87,8 +118,8 @@ def run_composite_backtest(
         # the history requirement. Checking the slice length made every
         # asset fail in every fold, producing zero trades and the false
         # impression that the regime gate was responsible.
-        scores = panel.composite[symbol].reindex(close.index)
-        if scores.notna().sum() == 0:
+        coin_scores = side_scores[symbol].reindex(close.index)
+        if coin_scores.notna().sum() == 0:
             continue
 
         # True OHLC is required: stop and target detection depends on the
@@ -101,10 +132,11 @@ def run_composite_backtest(
             df = df.rename(columns={df.columns[0]: "ts"})
 
         strategy = CompositeScoreStrategy(
-            scores=scores,
-            ranks=panel.rank[symbol].reindex(close.index),
+            scores=coin_scores,
+            ranks=ranks[symbol].reindex(close.index),
             regime=panel.regime.reindex(close.index),
-            params=params.signals,
+            params=params,
+            side=side,
         )
         result = engine.run(df, strategy, symbol=symbol, timeframe=params.scoring.timeframe)
         if not result.trades:
@@ -123,6 +155,17 @@ def run_composite_backtest(
             # bull one would misstate where the gate was actually applied.
             label = str(decision_regime.get(trade.entry_ts, "unknown"))
             regime_buckets.setdefault(label, []).append(trade.r_multiple)
+            pooled.append(
+                PooledTrade(
+                    symbol=symbol,
+                    entry_ts=trade.entry_ts,
+                    exit_ts=trade.exit_ts,
+                    r_multiple=trade.r_multiple,
+                    bars_held=trade.bars_held,
+                    exit_reason=trade.exit_reason,
+                    regime=label,
+                )
+            )
 
     if not pnls:
         return PooledResult(n_assets_traded=assets_traded)
@@ -151,4 +194,5 @@ def run_composite_backtest(
         total_fees_usd=fees,
         exit_reasons=reasons,
         by_regime=by_regime,
+        trades=pooled,
     )

@@ -10,6 +10,7 @@ from __future__ import annotations
 from pydantic import BaseModel
 
 from alpha_engine.config.settings import RiskParams
+from alpha_engine.core.side import Side, risk_per_unit
 
 
 class SizedPosition(BaseModel):
@@ -25,14 +26,15 @@ def size_position(
     stop_price: float,
     capital_usd: float,
     params: RiskParams,
+    side: Side = Side.LONG,
 ) -> SizedPosition | None:
     """Compute position size from risk fraction and stop distance.
 
     Returns:
         SizedPosition, or None if the geometry is untradeable
-        (stop at/above entry).
+        (stop on the wrong side of the entry, or on top of it).
     """
-    per_unit_risk = entry_price - stop_price
+    per_unit_risk = risk_per_unit(side, entry_price, stop_price)
     if per_unit_risk <= 0 or entry_price <= 0:
         return None
 
